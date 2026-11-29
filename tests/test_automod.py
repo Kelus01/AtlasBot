@@ -143,6 +143,73 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         )
         interaction.guild.get_member(3).ban.assert_not_awaited()
 
+    async def test_manual_third_warning_sends_ban_review_to_automod_channel(self) -> None:
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            connection.executemany(
+                """
+                INSERT INTO warnings
+                    (guild_id, user_id, moderator_id, reason, created_at)
+                VALUES (1, 3, 99, 'previous warning', '2025-01-01T00:00:00+00:00')
+                """,
+                [(), ()],
+            )
+
+        guild = SimpleNamespace(
+            id=1,
+            owner_id=99,
+            get_role=lambda _role_id: None,
+        )
+        member = SimpleNamespace(
+            id=3,
+            mention="<@3>",
+            top_role=0,
+        )
+        moderator = SimpleNamespace(id=99)
+        interaction = SimpleNamespace(
+            guild=guild,
+            guild_id=1,
+            author=moderator,
+            response=SimpleNamespace(send_message=AsyncMock()),
+        )
+
+        class FakeAlertChannel:
+            def __init__(self) -> None:
+                self.id = 123
+                self.guild = guild
+                self.send = AsyncMock()
+
+        alert_channel = FakeAlertChannel()
+        self.cog.bot = SimpleNamespace(get_channel=lambda _channel_id: alert_channel)
+        self.cog.moderation_alert_channel_id = alert_channel.id
+
+        with patch.object(self.cog, "_target_error", return_value=None), patch.object(
+            admin_module.disnake,
+            "TextChannel",
+            FakeAlertChannel,
+        ):
+            await self.cog.warn.callback(self.cog, interaction, member, "Manual test")
+
+        alert_channel.send.assert_awaited_once()
+        sent_embed = alert_channel.send.await_args.kwargs["embed"]
+        sent_view = alert_channel.send.await_args.kwargs["view"]
+        self.assertIn("3 активні варни", sent_embed.description)
+        self.assertIsInstance(sent_view, admin_module.AutomodBanView)
+        self.assertTrue(sent_embed.footer.text.startswith("Ban review #"))
+
+        review_interaction = self.make_interaction()
+        review_interaction.message.embeds[0].set_footer(text=sent_embed.footer.text)
+        review_interaction.guild.owner_id = 99
+        review_interaction.guild.get_member(3).ban.assert_not_awaited()
+
+        await self.cog.review_automod_ban(review_interaction)
+
+        review_interaction.guild.get_member(3).ban.assert_awaited_once()
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status = connection.execute(
+                "SELECT status FROM automod_incidents WHERE id = 2"
+            ).fetchone()[0]
+        self.assertEqual(status, "banned")
+
     async def test_mixed_incident_exposes_separate_warning_and_timeout_buttons(self) -> None:
         view = admin_module.AutomodReviewView(
             self.cog,

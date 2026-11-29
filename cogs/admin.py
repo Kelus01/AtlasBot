@@ -1023,7 +1023,10 @@ class Admin(commands.Cog):
             )
             return
         footer = inter.message.embeds[0].footer.text or ""
-        incident_match = re.search(r"Automod incident #(\d+)", footer)
+        incident_match = re.search(
+            r"(?:Automod incident|Ban review) #(\d+)",
+            footer,
+        )
         if incident_match is None:
             await inter.response.send_message(
                 "Не вдалося визначити номер інциденту.",
@@ -1313,7 +1316,10 @@ class Admin(commands.Cog):
             )
             return
         footer = inter.message.embeds[0].footer.text or ""
-        incident_match = re.search(r"Automod incident #(\d+)", footer)
+        incident_match = re.search(
+            r"(?:Automod incident|Ban review) #(\d+)",
+            footer,
+        )
         if incident_match is None:
             await inter.response.send_message(
                 "Не вдалося визначити номер інциденту.",
@@ -1395,7 +1401,7 @@ class Admin(commands.Cog):
 
         ban_reason = (
             f"Досягнуто {WARNING_THRESHOLD} активних попереджень. "
-            f"Автомод-інцидент #{incident_id}: {incident['reason']}"
+            f"Підстава: {incident['reason']}"
         )
         try:
             await target.ban(reason=ban_reason[:MAX_REASON_LENGTH], clean_history_duration=0)
@@ -1512,6 +1518,114 @@ class Admin(commands.Cog):
             )
             await inter.edit_original_response(success_message)
 
+    async def _send_warning_threshold_alert(
+        self,
+        inter: disnake.ApplicationCommandInteraction,
+        member: disnake.Member,
+        warning_id: int,
+        active_count: int,
+    ) -> None:
+        guild = inter.guild
+        alert_channel_id = self.moderation_alert_channel_id
+        if guild is None or alert_channel_id is None:
+            logger.error(
+                "Не вдалося надіслати повідомлення про поріг варнів: "
+                "guild або MODERATION_ALERT_CHANNEL_ID відсутній"
+            )
+            return
+
+        reason = (
+            f"Ручне попередження #{warning_id}; досягнуто "
+            f"{active_count} активних попереджень."
+        )
+        with sqlite3.connect(DATABASE_PATH) as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO automod_incidents
+                    (
+                        guild_id, channel_id, user_id, message_ids, reason,
+                        detected_at, status, warning_id, rule_ids
+                    )
+                VALUES (?, ?, ?, '[]', ?, ?, 'approved', ?, '[]')
+                """,
+                (
+                    guild.id,
+                    alert_channel_id,
+                    member.id,
+                    reason,
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    warning_id,
+                ),
+            )
+            review_id = cursor.lastrowid
+
+        try:
+            alert_channel = self.bot.get_channel(alert_channel_id)
+            if alert_channel is None:
+                alert_channel = await self.bot.fetch_channel(alert_channel_id)
+            if (
+                not isinstance(alert_channel, disnake.TextChannel)
+                or alert_channel.guild.id != guild.id
+            ):
+                raise ValueError(
+                    "MODERATION_ALERT_CHANNEL_ID must be a text channel in this guild"
+                )
+        except (disnake.HTTPException, ValueError):
+            with sqlite3.connect(DATABASE_PATH) as connection:
+                connection.execute(
+                    "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
+                    (review_id,),
+                )
+            logger.exception(
+                "Не вдалося отримати канал для повідомлення про 3 варни "
+                "(channel_id=%s, review_id=%s)",
+                alert_channel_id,
+                review_id,
+            )
+            return
+
+        embed = disnake.Embed(
+            title="Досягнуто поріг попереджень",
+            description=(
+                f"{member.mention} має **{active_count} активні варни**. "
+                "Адміністратор може розглянути бан; бот не застосовує його автоматично."
+            ),
+            colour=disnake.Colour.red(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name="Останнє попередження",
+            value=f"Видане вручну як **#{warning_id}**.",
+            inline=False,
+        )
+        embed.set_footer(text=f"Ban review #{review_id}")
+        moderator_role = guild.get_role(MODERATOR_ROLE_ID)
+        content = moderator_role.mention if moderator_role else None
+        allowed_mentions = (
+            disnake.AllowedMentions(roles=[moderator_role])
+            if moderator_role
+            else disnake.AllowedMentions.none()
+        )
+        try:
+            await alert_channel.send(
+                content=content,
+                embed=embed,
+                view=AutomodBanView(self),
+                allowed_mentions=allowed_mentions,
+            )
+        except disnake.HTTPException:
+            with sqlite3.connect(DATABASE_PATH) as connection:
+                connection.execute(
+                    "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
+                    (review_id,),
+                )
+            logger.exception(
+                "Не вдалося надіслати повідомлення про 3 варни "
+                "(review_id=%s, channel_id=%s)",
+                review_id,
+                alert_channel_id,
+            )
+
     @commands.slash_command(
         name="warn",
         description="Видати учаснику попередження",
@@ -1566,6 +1680,13 @@ class Admin(commands.Cog):
             ),
             ephemeral=True,
         )
+        if active_count >= WARNING_THRESHOLD:
+            await self._send_warning_threshold_alert(
+                inter,
+                member,
+                warning_id,
+                int(active_count),
+            )
         logger.info(
             "Попередження #%s видано (guild_id=%s, user_id=%s, moderator_id=%s)",
             warning_id,
