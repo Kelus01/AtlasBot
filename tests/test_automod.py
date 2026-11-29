@@ -1,0 +1,530 @@
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock, patch
+
+import disnake
+
+import cogs.admin as admin_module
+
+
+class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        database_path = Path(self.temp_dir.name) / "moderation.sqlite3"
+        self.data_dir_patcher = patch.object(
+            admin_module,
+            "DATA_DIR",
+            Path(self.temp_dir.name),
+        )
+        self.database_patcher = patch.object(
+            admin_module,
+            "DATABASE_PATH",
+            database_path,
+        )
+        self.data_dir_patcher.start()
+        self.database_patcher.start()
+        self.addCleanup(self.data_dir_patcher.stop)
+        self.addCleanup(self.database_patcher.stop)
+        self.cog = admin_module.Admin(SimpleNamespace())
+        with sqlite3.connect(database_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO automod_incidents
+                    (
+                        guild_id, channel_id, user_id, message_ids, reason,
+                        detected_at, rule_ids
+                    )
+                VALUES (1, 2, 3, '[]', 'Правило 1.3: test', '2025-01-01T00:00:00+00:00', '["1.3"]')
+                """
+            )
+
+    @staticmethod
+    def make_interaction() -> disnake.MessageInteraction:
+        moderator = SimpleNamespace(
+            id=99,
+            guild_permissions=SimpleNamespace(
+                moderate_members=True,
+                ban_members=True,
+            ),
+        )
+        target = SimpleNamespace(
+            id=3,
+            mention="<@3>",
+            top_role=0,
+            timeout=AsyncMock(),
+            ban=AsyncMock(),
+        )
+        guild = SimpleNamespace(
+            id=1,
+            owner_id=moderator.id,
+            me=SimpleNamespace(top_role=1),
+            get_member=lambda user_id: target if user_id == target.id else None,
+        )
+        embed = disnake.Embed(title="Automod")
+        embed.set_footer(text="Automod incident #1")
+        message = SimpleNamespace(
+            embeds=[embed],
+            edit=AsyncMock(),
+        )
+        return cast(
+            disnake.MessageInteraction,
+            SimpleNamespace(
+                guild=guild,
+                author=moderator,
+                message=message,
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            ),
+        )
+
+    async def test_approval_creates_one_warning_and_closes_incident(self) -> None:
+        interaction = self.make_interaction()
+
+        await self.cog.review_automod(interaction, action="warning")
+        await self.cog.review_automod(interaction, action="warning")
+
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status, warning_id = connection.execute(
+                "SELECT status, warning_id FROM automod_incidents WHERE id = 1"
+            ).fetchone()
+            warning_count = connection.execute(
+                "SELECT COUNT(*) FROM warnings WHERE guild_id = 1 AND user_id = 3"
+            ).fetchone()[0]
+
+        self.assertEqual(status, "approved")
+        self.assertIsNotNone(warning_id)
+        self.assertEqual(warning_count, 1)
+
+    async def test_rejection_closes_incident_without_warning(self) -> None:
+        interaction = self.make_interaction()
+
+        await self.cog.review_automod(interaction, action="dismiss")
+
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status = connection.execute(
+                "SELECT status FROM automod_incidents WHERE id = 1"
+            ).fetchone()[0]
+            warning_count = connection.execute(
+                "SELECT COUNT(*) FROM warnings"
+            ).fetchone()[0]
+
+        self.assertEqual(status, "dismissed")
+        self.assertEqual(warning_count, 0)
+
+    async def test_third_automod_warning_offers_ban_without_applying_it(self) -> None:
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            connection.executemany(
+                """
+                INSERT INTO warnings
+                    (guild_id, user_id, moderator_id, reason, created_at)
+                VALUES (1, 3, 99, 'previous warning', '2025-01-01T00:00:00+00:00')
+                """,
+                [(), ()],
+            )
+        interaction = self.make_interaction()
+
+        await self.cog.review_automod(interaction, action="warning")
+
+        self.assertIn(
+            "Бот не банить автоматично",
+            interaction.edit_original_response.call_args.kwargs["content"],
+        )
+        view = interaction.message.edit.await_args.kwargs["view"]
+        self.assertIsInstance(view, admin_module.AutomodBanView)
+        self.assertEqual(
+            interaction.message.edit.await_args.kwargs["embed"].fields[-1].name,
+            "Поріг попереджень досягнуто",
+        )
+        interaction.guild.get_member(3).ban.assert_not_awaited()
+
+    async def test_mixed_incident_exposes_separate_warning_and_timeout_buttons(self) -> None:
+        view = admin_module.AutomodReviewView(
+            self.cog,
+            actions={"warning", "timeout"},
+            timeout_minutes=60,
+        )
+        buttons = {item.custom_id: item for item in view.children}
+
+        self.assertFalse(buttons[admin_module.AUTOMOD_APPROVE_CUSTOM_ID].disabled)
+        self.assertFalse(buttons[admin_module.AUTOMOD_TIMEOUT_CUSTOM_ID].disabled)
+        self.assertEqual(
+            buttons[admin_module.AUTOMOD_TIMEOUT_CUSTOM_ID].label,
+            "Таймаут 60 хв",
+        )
+
+    async def test_automod_timeout_uses_recommended_duration(self) -> None:
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            connection.execute(
+                """
+                UPDATE automod_incidents SET rule_ids = '["1.4"]', timeout_minutes = 60
+                WHERE id = 1
+                """
+            )
+        interaction = self.make_interaction()
+
+        await self.cog.review_automod(interaction, action="timeout")
+
+        target = interaction.guild.get_member(3)
+        target.timeout.assert_awaited_once()
+        self.assertEqual(
+            target.timeout.await_args.kwargs["duration"].total_seconds(),
+            3600,
+        )
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status = connection.execute(
+                "SELECT status FROM automod_incidents WHERE id = 1"
+            ).fetchone()[0]
+        self.assertEqual(status, "timed_out")
+
+    async def test_ban_button_requires_three_active_warnings_and_bans_on_click(self) -> None:
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            connection.execute(
+                "UPDATE automod_incidents SET status = 'approved' WHERE id = 1"
+            )
+            connection.executemany(
+                """
+                INSERT INTO warnings
+                    (guild_id, user_id, moderator_id, reason, created_at)
+                VALUES (1, 3, 99, 'warning', '2025-01-01T00:00:00+00:00')
+                """,
+                [(), (), ()],
+            )
+        interaction = self.make_interaction()
+
+        await self.cog.review_automod_ban(interaction)
+
+        target = interaction.guild.get_member(3)
+        target.ban.assert_awaited_once()
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status = connection.execute(
+                "SELECT status FROM automod_incidents WHERE id = 1"
+            ).fetchone()[0]
+        self.assertEqual(status, "banned")
+
+    async def test_flood_alert_triggers_at_threshold_and_obeys_cooldown(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        guild = SimpleNamespace(id=1)
+        author = SimpleNamespace(
+            id=3,
+            bot=False,
+            guild_permissions=SimpleNamespace(moderate_members=False),
+        )
+        channel = SimpleNamespace(
+            id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+            topic=None,
+        )
+        messages = [
+            SimpleNamespace(
+                guild=guild,
+                author=author,
+                channel=channel,
+                content="",
+                created_at=None,
+            )
+            for _ in range(6)
+        ]
+
+        with patch("cogs.admin.time.monotonic", side_effect=range(1, 7)):
+            for message in messages:
+                await self.cog.on_message(message)
+
+        self.cog._send_flood_alert.assert_awaited_once()
+        triggered_messages = self.cog._send_flood_alert.await_args.args[1]
+        self.assertEqual(len(triggered_messages), admin_module.FLOOD_MESSAGE_LIMIT)
+        self.assertEqual(triggered_messages[-1], messages[4])
+
+    async def test_rule_candidates_generate_a_single_review_report(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        author = SimpleNamespace(
+            id=3,
+            bot=False,
+            guild_permissions=SimpleNamespace(moderate_members=False),
+        )
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=author,
+            channel=SimpleNamespace(
+                id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+                topic=None,
+            ),
+            content="Подивіться https://example.com",
+        )
+
+        with patch("cogs.admin.time.monotonic", return_value=1):
+            await self.cog.on_message(message)
+
+        self.cog._send_rule_alert.assert_awaited_once()
+        self.assertIn("1.4", self.cog._send_rule_alert.await_args.args[2])
+
+    async def test_support_tickets_are_excluded_from_all_automod(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(
+                id=3,
+                bot=False,
+                guild_permissions=SimpleNamespace(moderate_members=False),
+            ),
+            channel=SimpleNamespace(id=2, topic="atlasbot-ticket:3:mode:ai"),
+            content="Подивіться https://example.com",
+        )
+
+        await self.cog.on_message(message)
+
+        self.cog._send_flood_alert.assert_not_awaited()
+        self.cog._send_rule_alert.assert_not_awaited()
+
+    async def test_content_post_with_klipy_gif_link_is_not_flagged(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(
+                id=3,
+                bot=False,
+                guild_permissions=SimpleNamespace(moderate_members=False),
+            ),
+            channel=SimpleNamespace(
+                id=admin_module.CONTENT_CHANNEL_ID,
+                topic=None,
+            ),
+            content="https://klipy.com/gifs/waving-lizard",
+            attachments=[],
+            stickers=[],
+            embeds=[],
+        )
+
+        with patch("cogs.admin.time.monotonic", return_value=1):
+            await self.cog.on_message(message)
+
+        self.cog._send_rule_alert.assert_not_awaited()
+
+    async def test_text_only_content_post_triggers_offtopic_report(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(
+                id=3,
+                bot=False,
+                guild_permissions=SimpleNamespace(moderate_members=False),
+            ),
+            channel=SimpleNamespace(
+                id=admin_module.CONTENT_CHANNEL_ID,
+                topic=None,
+            ),
+            content="Просто текст без медіа",
+            attachments=[],
+            stickers=[],
+            embeds=[],
+        )
+
+        with patch("cogs.admin.time.monotonic", return_value=1):
+            await self.cog.on_message(message)
+
+        self.cog._send_rule_alert.assert_awaited_once()
+        self.assertIn("1.7", self.cog._send_rule_alert.await_args.args[2])
+
+    async def test_content_post_with_embedded_gif_is_not_flagged_as_offtopic(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(
+                id=3,
+                bot=False,
+                guild_permissions=SimpleNamespace(moderate_members=False),
+            ),
+            channel=SimpleNamespace(
+                id=admin_module.CONTENT_CHANNEL_ID,
+                topic=None,
+            ),
+            content="https://tenor.com/view/cat-123",
+            attachments=[],
+            stickers=[],
+            embeds=[
+                SimpleNamespace(
+                    type="rich",
+                    image=SimpleNamespace(url="https://media.tenor.com/cat.gif"),
+                    thumbnail=None,
+                    video=None,
+                )
+            ],
+        )
+
+        with patch("cogs.admin.time.monotonic", return_value=1):
+            await self.cog.on_message(message)
+
+        self.cog._send_rule_alert.assert_not_awaited()
+
+    async def test_automod_ignores_channels_outside_the_two_configured_ids(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        message = SimpleNamespace(
+            guild=SimpleNamespace(id=1),
+            author=SimpleNamespace(
+                id=3,
+                bot=False,
+                guild_permissions=SimpleNamespace(moderate_members=False),
+            ),
+            channel=SimpleNamespace(id=999, topic=None),
+            content="https://example.com",
+        )
+
+        await self.cog.on_message(message)
+
+        self.cog._send_flood_alert.assert_not_awaited()
+        self.cog._send_rule_alert.assert_not_awaited()
+
+    async def test_rule_report_redacts_personal_data_and_persists_incident(self) -> None:
+        member = SimpleNamespace(id=3, display_name="Member", mention="<@3>")
+        guild = SimpleNamespace(
+            id=1,
+            get_member=lambda user_id: member if user_id == member.id else None,
+            get_role=lambda role_id: None,
+        )
+
+        class FakeAlertChannel:
+            def __init__(self) -> None:
+                self.id = 123
+                self.guild = guild
+                self.send = AsyncMock()
+
+        alert_channel = FakeAlertChannel()
+        self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
+        self.cog.moderation_alert_channel_id = alert_channel.id
+        message = SimpleNamespace(
+            id=555,
+            guild=guild,
+            author=SimpleNamespace(id=member.id),
+            channel=SimpleNamespace(id=2, name="general"),
+            content="Мій контакт test@example.com",
+            created_at=datetime.now(timezone.utc),
+            attachments=[],
+            jump_url="https://discord.com/channels/1/2/555",
+        )
+        analyzer_result = {
+            "summary": "Можливе поширення приватного контакту.",
+            "findings": [
+                {
+                    "participant": "P1",
+                    "rule_id": "1.5",
+                    "severity": "medium",
+                    "reasoning": "Повідомлення містить схожий на email контакт.",
+                    "evidence_ids": [1],
+                    "recommendation": "admin_review",
+                }
+            ],
+            "uncertainties": [],
+            "model": "test-model",
+            "elapsed": 0.1,
+        }
+        analyzer = AsyncMock(return_value=analyzer_result)
+
+        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+            admin_module.disnake,
+            "TextChannel",
+            FakeAlertChannel,
+        ):
+            await self.cog._send_rule_alert(
+                message,
+                [message],
+                {"1.5": ["Локально виявлено email; значення замасковано."]},
+            )
+
+        analyzed_content = analyzer.await_args.args[3][0]["content"]
+        self.assertNotIn("test@example.com", analyzed_content)
+        self.assertEqual(
+            analyzer.await_args.kwargs["candidate_rule_ids"],
+            {"1.5"},
+        )
+        alert_channel.send.assert_awaited_once()
+        sent_embed = alert_channel.send.await_args.kwargs["embed"]
+        embed_text = " ".join(
+            [
+                sent_embed.title or "",
+                sent_embed.description or "",
+                sent_embed.footer.text or "",
+                *(field.value for field in sent_embed.fields),
+            ]
+        )
+        self.assertNotIn("test@example.com", embed_text)
+        self.assertIn("[email приховано]", embed_text)
+        self.assertIn("Automod incident #2", sent_embed.footer.text or "")
+
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            status, user_id, message_ids, reason = connection.execute(
+                """
+                SELECT status, user_id, message_ids, reason
+                FROM automod_incidents
+                WHERE id = 2
+                """
+            ).fetchone()
+        self.assertEqual(status, "pending")
+        self.assertEqual(user_id, member.id)
+        self.assertEqual(message_ids, "[555]")
+        self.assertIn("Правило 1.5", reason)
+
+
+class AutomodDetectorTests(unittest.TestCase):
+    def test_ignores_gif_links_but_keeps_other_links_as_candidates(self) -> None:
+        gif_links = (
+            "https://tenor.com/view/cat-123 "
+            "https://media.giphy.com/media/abc/giphy.gif "
+            "https://klipy.com/gifs/waving-lizard "
+            "https://cdn.discordapp.com/attachments/1/2/animation.gif?width=400"
+        )
+
+        self.assertNotIn("1.4", admin_module.detect_automod_candidates(gif_links))
+        self.assertIn(
+            "1.4",
+            admin_module.detect_automod_candidates(
+                f"{gif_links} https://example.com/product"
+            ),
+        )
+
+    def test_detects_requested_rule_candidates_without_exposing_pii(self) -> None:
+        content = (
+            "Ненавиджу мігрантів. Я тут адмін. Напишіть на test@example.com "
+            "або +380 50 123 45 67, дивіться https://example.com"
+        )
+
+        candidates = admin_module.detect_automod_candidates(content)
+        sanitized = admin_module.sanitize_automod_content(content)
+
+        self.assertEqual(set(candidates), {"1.3", "1.4", "1.5", "1.9"})
+        self.assertNotIn("test@example.com", sanitized)
+        self.assertNotIn("+380 50 123 45 67", sanitized)
+        self.assertNotIn("https://example.com", sanitized)
+
+    def test_counts_repeated_profanity_for_excessive_language_trigger(self) -> None:
+        self.assertEqual(
+            admin_module.count_profanity_matches("бля, сука, fuck"),
+            3,
+        )
+
+    def test_ticket_thread_is_recognized_from_parent_channel_topic(self) -> None:
+        parent = SimpleNamespace(topic="atlasbot-ticket:3:mode:ai")
+        thread = SimpleNamespace(parent=parent)
+
+        self.assertTrue(admin_module.is_support_ticket_channel(thread))
+
+
+if __name__ == "__main__":
+    unittest.main()
