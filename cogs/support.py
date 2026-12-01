@@ -52,7 +52,7 @@ def message_history_content(message: disnake.Message) -> str:
 
 
 class TicketModal(disnake.ui.Modal):
-    def __init__(self, bot: commands.InteractionBot) -> None:
+    def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         components = [
             disnake.ui.TextInput(
@@ -268,7 +268,7 @@ class AIResponseView(disnake.ui.View):
 
 
 class Support(commands.Cog):
-    def __init__(self, bot: commands.InteractionBot) -> None:
+    def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._panel_checked = False
 
@@ -622,5 +622,5 @@ class Support(commands.Cog):
             await self.wait_for_admin(inter)
 
 
-def setup(bot: commands.InteractionBot) -> None:
+def setup(bot: commands.Bot) -> None:
     bot.add_cog(Support(bot))

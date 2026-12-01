@@ -136,7 +136,12 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             interaction.edit_original_response.call_args.kwargs["content"],
         )
         view = interaction.message.edit.await_args.kwargs["view"]
-        self.assertIsInstance(view, admin_module.AutomodBanView)
+        self.assertIsInstance(view, admin_module.AutomodReviewView)
+        self.assertEqual(len(view.children), 1)
+        self.assertEqual(
+            view.children[0].custom_id,
+            admin_module.AUTOMOD_BAN_CUSTOM_ID,
+        )
         self.assertEqual(
             interaction.message.edit.await_args.kwargs["embed"].fields[-1].name,
             "Поріг попереджень досягнуто",
@@ -193,7 +198,8 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         sent_embed = alert_channel.send.await_args.kwargs["embed"]
         sent_view = alert_channel.send.await_args.kwargs["view"]
         self.assertIn("3 активні варни", sent_embed.description)
-        self.assertIsInstance(sent_view, admin_module.AutomodBanView)
+        self.assertIsInstance(sent_view, admin_module.AutomodReviewView)
+        self.assertEqual(len(sent_view.children), 1)
         self.assertTrue(sent_embed.footer.text.startswith("Ban review #"))
 
         review_interaction = self.make_interaction()
@@ -224,6 +230,13 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             buttons[admin_module.AUTOMOD_TIMEOUT_CUSTOM_ID].label,
             "Таймаут 60 хв",
         )
+        self.assertNotIn(admin_module.AUTOMOD_BAN_CUSTOM_ID, buttons)
+
+    async def test_report_view_enables_ban_button_at_warning_threshold(self) -> None:
+        view = admin_module.AutomodReviewView(self.cog, include_ban=True)
+        buttons = {item.custom_id: item for item in view.children}
+
+        self.assertFalse(buttons[admin_module.AUTOMOD_BAN_CUSTOM_ID].disabled)
 
     async def test_automod_timeout_uses_recommended_duration(self) -> None:
         with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
@@ -251,9 +264,6 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ban_button_requires_three_active_warnings_and_bans_on_click(self) -> None:
         with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
-            connection.execute(
-                "UPDATE automod_incidents SET status = 'approved' WHERE id = 1"
-            )
             connection.executemany(
                 """
                 INSERT INTO warnings
@@ -307,6 +317,60 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         triggered_messages = self.cog._send_flood_alert.await_args.args[1]
         self.assertEqual(len(triggered_messages), admin_module.FLOOD_MESSAGE_LIMIT)
         self.assertEqual(triggered_messages[-1], messages[4])
+
+    async def test_flood_suppresses_all_automod_for_user_for_five_minutes(self) -> None:
+        self.cog.moderation_alert_channel_id = 123
+        self.cog._send_flood_alert = AsyncMock()
+        self.cog._send_rule_alert = AsyncMock()
+        guild = SimpleNamespace(id=1)
+        author = SimpleNamespace(
+            id=3,
+            bot=False,
+            guild_permissions=SimpleNamespace(moderate_members=False),
+        )
+        flood_channel = SimpleNamespace(
+            id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+            topic=None,
+        )
+        flood_messages = [
+            SimpleNamespace(
+                guild=guild,
+                author=author,
+                channel=flood_channel,
+                content="",
+            )
+            for _ in range(admin_module.FLOOD_MESSAGE_LIMIT)
+        ]
+        link_message = SimpleNamespace(
+            guild=guild,
+            author=author,
+            channel=flood_channel,
+            content="https://example.com",
+        )
+        after_cooldown_message = SimpleNamespace(
+            guild=guild,
+            author=author,
+            channel=flood_channel,
+            content="https://example.com",
+        )
+
+        with patch(
+            "cogs.admin.time.monotonic",
+            side_effect=[0, 1, 2, 3, 4, 100, 304],
+        ):
+            for message in [
+                *flood_messages,
+                link_message,
+                after_cooldown_message,
+            ]:
+                await self.cog.on_message(message)
+
+        self.cog._send_flood_alert.assert_awaited_once()
+        self.cog._send_rule_alert.assert_awaited_once()
+        self.assertIs(
+            self.cog._send_rule_alert.await_args.args[0],
+            after_cooldown_message,
+        )
 
     async def test_rule_candidates_generate_a_single_review_report(self) -> None:
         self.cog.moderation_alert_channel_id = 123
@@ -460,6 +524,15 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cog._send_rule_alert.assert_not_awaited()
 
     async def test_rule_report_redacts_personal_data_and_persists_incident(self) -> None:
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            connection.executemany(
+                """
+                INSERT INTO warnings
+                    (guild_id, user_id, moderator_id, reason, created_at)
+                VALUES (1, 3, 99, 'previous warning', '2025-01-01T00:00:00+00:00')
+                """,
+                [(), (), ()],
+            )
         member = SimpleNamespace(id=3, display_name="Member", mention="<@3>")
         guild = SimpleNamespace(
             id=1,
@@ -522,6 +595,13 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             {"1.5"},
         )
         alert_channel.send.assert_awaited_once()
+        sent_view = alert_channel.send.await_args.kwargs["view"]
+        ban_button = next(
+            item
+            for item in sent_view.children
+            if item.custom_id == admin_module.AUTOMOD_BAN_CUSTOM_ID
+        )
+        self.assertFalse(ban_button.disabled)
         sent_embed = alert_channel.send.await_args.kwargs["embed"]
         embed_text = " ".join(
             [

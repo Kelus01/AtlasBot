@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import re
 import sqlite3
+import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -33,12 +35,12 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = DATA_DIR / "moderation.sqlite3"
 MAX_REASON_LENGTH = 500
 MAX_TIMEOUT_MINUTES = 28 * 24 * 60
-MAX_ANALYSIS_MINUTES = 24 * 60
+MAX_ANALYSIS_MINUTES = 72 * 60
 MAX_SCANNED_MESSAGES = 2000
 MAX_SELECTED_MESSAGES = 300
 FLOOD_WINDOW_SECONDS = 10
 FLOOD_MESSAGE_LIMIT = 5
-FLOOD_ALERT_COOLDOWN_SECONDS = 60
+FLOOD_AUTOMOD_SUPPRESSION_SECONDS = 5 * 60
 RULE_ALERT_COOLDOWN_SECONDS = 60
 PROFANITY_WINDOW_SECONDS = 60
 PROFANITY_LIMIT = 3
@@ -96,6 +98,16 @@ def split_discord_message(content: str, limit: int = DISCORD_MESSAGE_LIMIT) -> l
     if content:
         chunks.append(content)
     return chunks
+
+
+def analysis_period_minutes(hours: int, minutes: int) -> int | None:
+    if not 0 <= hours <= 72 or not 0 <= minutes <= 59:
+        return None
+    total_minutes = hours * 60 + minutes
+    if not 1 <= total_minutes <= MAX_ANALYSIS_MINUTES:
+        return None
+
+    return total_minutes
 
 
 def sanitize_moderation_content(content: str) -> str:
@@ -202,17 +214,31 @@ class AutomodReviewView(disnake.ui.View):
         cog: "Admin",
         actions: set[str] | None = None,
         timeout_minutes: int | None = None,
+        include_ban: bool = False,
+        ban_only: bool = False,
     ) -> None:
         super().__init__(timeout=None)
         self.cog = cog
         allowed_actions = {"warning", "timeout"} if actions is None else actions
-        for item in self.children:
+        for item in list(self.children):
+            if (
+                item.custom_id == AUTOMOD_BAN_CUSTOM_ID
+                and not include_ban
+            ) or (
+                ban_only and item.custom_id != AUTOMOD_BAN_CUSTOM_ID
+            ):
+                self.remove_item(item)
+                continue
             if item.custom_id == AUTOMOD_APPROVE_CUSTOM_ID:
                 item.disabled = "warning" not in allowed_actions
             elif item.custom_id == AUTOMOD_TIMEOUT_CUSTOM_ID:
                 item.disabled = "timeout" not in allowed_actions
                 if timeout_minutes is not None:
                     item.label = f"Таймаут {timeout_minutes} хв"
+            elif item.custom_id == AUTOMOD_BAN_CUSTOM_ID:
+                item.disabled = not include_ban
+            elif ban_only:
+                self.remove_item(item)
 
     @disnake.ui.button(
         label="Видати варн",
@@ -250,18 +276,12 @@ class AutomodReviewView(disnake.ui.View):
     ) -> None:
         await self.cog.review_automod(inter, action="dismiss")
 
-
-class AutomodBanView(disnake.ui.View):
-    def __init__(self, cog: "Admin") -> None:
-        super().__init__(timeout=None)
-        self.cog = cog
-
     @disnake.ui.button(
-        label="Розглянути бан за 3 варни",
+        label="Заблокувати (3 варни)",
         style=disnake.ButtonStyle.danger,
         custom_id=AUTOMOD_BAN_CUSTOM_ID,
     )
-    async def ban(
+    async def ban_action(
         self,
         _button: disnake.ui.Button,
         inter: disnake.MessageInteraction,
@@ -270,7 +290,7 @@ class AutomodBanView(disnake.ui.View):
 
 
 class Admin(commands.Cog):
-    def __init__(self, bot: commands.InteractionBot) -> None:
+    def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(DATABASE_PATH) as connection:
@@ -348,7 +368,7 @@ class Admin(commands.Cog):
         self._flood_activity: dict[
             tuple[int, int, int], deque[tuple[float, disnake.Message]]
         ] = {}
-        self._flood_alerted_until: dict[tuple[int, int, int], float] = {}
+        self._automod_suppressed_until: dict[tuple[int, int], float] = {}
         self._profanity_activity: dict[
             tuple[int, int, int], deque[tuple[float, disnake.Message, int]]
         ] = {}
@@ -357,8 +377,50 @@ class Admin(commands.Cog):
         self._automod_alert_error_logged = False
 
     async def cog_load(self) -> None:
-        self.bot.add_view(AutomodReviewView(self))
-        self.bot.add_view(AutomodBanView(self))
+        self.bot.add_view(AutomodReviewView(self, include_ban=True))
+
+    @commands.command(name="jsk", help="Show AtlasBot's runtime status")
+    async def status_command(self, ctx: commands.Context) -> None:
+        if ctx.guild is None or not ctx.author.guild_permissions.administrator:
+            await ctx.send(
+                "This command is available to server administrators only.",
+                delete_after=8,
+                allowed_mentions=disnake.AllowedMentions.none(),
+            )
+            return
+
+        guilds = self.bot.guilds
+        member_count = sum(len(guild.members) for guild in guilds)
+        shard_count = self.bot.shard_count or 1
+        shard_status = (
+            f"Enabled ({shard_count} shard(s))"
+            if self.bot.shard_count
+            else "Disabled (1 shard)"
+        )
+        extension_names = sorted(self.bot.extensions)
+        cog_names = sorted(self.bot.cogs)
+        intents = self.bot.intents
+
+        status = (
+            f"AtlasBot status\n"
+            f"disnake {disnake.__version__} | Python {platform.python_version()} "
+            f"on {platform.system()}\n\n"
+            f"Loaded modules: {', '.join(extension_names) or 'none'}\n"
+            f"Loaded cogs: {', '.join(cog_names) or 'none'}\n"
+            f"Process: PID {os.getpid()} | Threads: {threading.active_count()}\n"
+            f"Guilds in cache: {len(guilds)}\n"
+            f"Members in cache: {member_count}\n"
+            f"Sharding: {shard_status}\n"
+            f"WebSocket latency: {round(self.bot.latency * 1000)} ms\n"
+            f"Enabled intents: Message Content "
+            f"{'yes' if intents.message_content else 'no'}, "
+            f"Members {'yes' if intents.members else 'no'}, "
+            f"Presences {'yes' if intents.presences else 'no'}"
+        )
+        await ctx.send(
+            status[:2000],
+            allowed_mentions=disnake.AllowedMentions.none(),
+        )
 
     @staticmethod
     def _reason_error(reason: str) -> str | None:
@@ -635,6 +697,10 @@ class Admin(commands.Cog):
                     self,
                     actions={"timeout"},
                     timeout_minutes=timeout_minutes,
+                    include_ban=(
+                        warning_counts.get(message.author.id, 0)
+                        >= WARNING_THRESHOLD
+                    ),
                 ),
                 allowed_mentions=allowed_mentions,
             )
@@ -889,6 +955,7 @@ class Admin(commands.Cog):
                     self,
                     actions=moderation_actions_for_rules(actionable_rule_ids),
                     timeout_minutes=timeout_minutes,
+                    include_ban=warning_counts.get(member.id, 0) >= WARNING_THRESHOLD,
                 ),
                 allowed_mentions=allowed_mentions,
             )
@@ -933,17 +1000,21 @@ class Admin(commands.Cog):
 
         key = (message.guild.id, message.channel.id, message.author.id)
         now = time.monotonic()
+        suppression_key = (message.guild.id, message.author.id)
+        if self._automod_suppressed_until.get(suppression_key, 0) > now:
+            return
+
         activity = self._flood_activity.setdefault(key, deque())
         while activity and now - activity[0][0] > FLOOD_WINDOW_SECONDS:
             activity.popleft()
         activity.append((now, message))
-        if (
-            len(activity) >= FLOOD_MESSAGE_LIMIT
-            and self._flood_alerted_until.get(key, 0) <= now
-        ):
-            self._flood_alerted_until[key] = now + FLOOD_ALERT_COOLDOWN_SECONDS
+        if len(activity) >= FLOOD_MESSAGE_LIMIT:
+            self._automod_suppressed_until[suppression_key] = (
+                now + FLOOD_AUTOMOD_SUPPRESSION_SECONDS
+            )
             triggered_messages = [item for _, item in activity][-FLOOD_MESSAGE_LIMIT:]
             await self._send_flood_alert(message, triggered_messages)
+            return
 
         candidates = detect_automod_candidates(message.content)
         if (
@@ -1273,7 +1344,7 @@ class Admin(commands.Cog):
             await inter.message.edit(
                 embed=updated_embed,
                 view=(
-                    AutomodBanView(self)
+                    AutomodReviewView(self, include_ban=True, ban_only=True)
                     if action == "warning" and active_count >= WARNING_THRESHOLD
                     else None
                 ),
@@ -1338,9 +1409,9 @@ class Admin(commands.Cog):
                 """,
                 (incident_id, guild.id),
             ).fetchone()
-            if incident is None or incident["status"] != "approved":
+            if incident is None or incident["status"] not in {"pending", "approved"}:
                 await inter.edit_original_response(
-                    content="Бан уже розглянуто або варн-інцидент не знайдений."
+                    content="Бан уже розглянуто або автомод-звіт не знайдений."
                 )
                 return
             active_count = int(
@@ -1389,7 +1460,7 @@ class Admin(commands.Cog):
             cursor = connection.execute(
                 """
                 UPDATE automod_incidents SET status = 'ban_processing'
-                WHERE id = ? AND guild_id = ? AND status = 'approved'
+                WHERE id = ? AND guild_id = ? AND status IN ('pending', 'approved')
                 """,
                 (incident_id, guild.id),
             )
@@ -1610,7 +1681,7 @@ class Admin(commands.Cog):
             await alert_channel.send(
                 content=content,
                 embed=embed,
-                view=AutomodBanView(self),
+                view=AutomodReviewView(self, include_ban=True, ban_only=True),
                 allowed_mentions=allowed_mentions,
             )
         except disnake.HTTPException:
@@ -2093,9 +2164,20 @@ class Admin(commands.Cog):
     async def analyze_chat(
         self,
         inter: disnake.ApplicationCommandInteraction,
-        minutes: int,
         user1: disnake.Member,
         user2: disnake.Member,
+        hours: int = commands.Param(
+            default=0,
+            description="Кількість годин для періоду аналізу (0–72)",
+            ge=0,
+            le=72,
+        ),
+        minutes: int = commands.Param(
+            default=0,
+            description="Додаткова кількість хвилин (0–59)",
+            ge=0,
+            le=59,
+        ),
         user3: disnake.Member | None = None,
         user4: disnake.Member | None = None,
         user5: disnake.Member | None = None,
@@ -2107,6 +2189,7 @@ class Admin(commands.Cog):
     ) -> None:
         guild = inter.guild
         channel = inter.channel
+        period_minutes = analysis_period_minutes(hours, minutes)
         if guild is None:
             await inter.response.send_message(
                 "Команду можна використовувати лише на сервері.",
@@ -2125,9 +2208,11 @@ class Admin(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not 1 <= minutes <= MAX_ANALYSIS_MINUTES:
+        if period_minutes is None:
             await inter.response.send_message(
-                f"Період має бути від 1 до {MAX_ANALYSIS_MINUTES} хвилин (24 години).",
+                "Вкажіть період від 1 хвилини до 72 годин. "
+                "Наприклад: 1 година — hours=1, minutes=0; "
+                "16 годин 35 хвилин — hours=16, minutes=35.",
                 ephemeral=True,
             )
             return
@@ -2178,7 +2263,7 @@ class Admin(commands.Cog):
             return
 
         await inter.response.defer(ephemeral=True)
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=period_minutes)
         selected_ids = set(user_ids)
         participant_by_user_id = {
             member.id: f"P{index}"
@@ -2289,7 +2374,7 @@ class Admin(commands.Cog):
             }
             result = await analyze_messages(
                 channel.name,
-                minutes,
+                period_minutes,
                 selected_users,
                 analyzed_messages,
                 participant_warning_counts,
@@ -2319,5 +2404,5 @@ class Admin(commands.Cog):
         )
 
 
-def setup(bot: commands.InteractionBot) -> None:
+def setup(bot: commands.Bot) -> None:
     bot.add_cog(Admin(bot))

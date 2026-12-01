@@ -1,6 +1,10 @@
 import unittest
 
-from cogs.admin import sanitize_moderation_content, split_discord_message
+from cogs.admin import (
+    analysis_period_minutes,
+    sanitize_moderation_content,
+    split_discord_message,
+)
 from moderation_ai.analyzer import (
     ModerationAIError,
     RULES_FILE,
@@ -148,6 +152,15 @@ class ModerationResultTests(unittest.TestCase):
         self.assertGreater(len(chunks), 1)
         self.assertTrue(all(len(chunk) <= 200 for chunk in chunks))
         self.assertEqual("".join(chunks), content)
+
+    def test_analysis_period_accepts_hours_and_minutes_within_one_day(self) -> None:
+        self.assertEqual(analysis_period_minutes(1, 0), 60)
+        self.assertEqual(analysis_period_minutes(0, 15), 15)
+        self.assertEqual(analysis_period_minutes(16, 35), 995)
+        self.assertEqual(analysis_period_minutes(72, 0), 4320)
+        self.assertIsNone(analysis_period_minutes(0, 0))
+        self.assertIsNone(analysis_period_minutes(72, 1))
+        self.assertIsNone(analysis_period_minutes(1, 60))
 
 
 if __name__ == "__main__":

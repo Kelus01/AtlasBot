@@ -22,7 +22,7 @@ async def main() -> None:
 
     intents = disnake.Intents.default()
     intents.message_content = True
-    bot = commands.InteractionBot(intents=intents)
+    bot = commands.Bot(command_prefix="*", intents=intents)
 
     for cog_file in (ROOT_DIR / "cogs").glob("*.py"):
         if cog_file.name != "__init__.py":

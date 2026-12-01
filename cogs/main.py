@@ -3,7 +3,7 @@ from disnake.ext import commands
 
 
 class General(commands.Cog):
-    def __init__(self, bot: commands.InteractionBot) -> None:
+    def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
     @commands.slash_command(description="test")
@@ -16,7 +16,7 @@ class General(commands.Cog):
         await inter.response.send_message(f"Hi, {inter.author.mention}!")
 
 
-def setup(bot: commands.InteractionBot) -> None:
+def setup(bot: commands.Bot) -> None:
     bot.add_cog(General(bot))
 
 
