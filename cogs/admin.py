@@ -44,6 +44,9 @@ FLOOD_AUTOMOD_SUPPRESSION_SECONDS = 5 * 60
 RULE_ALERT_COOLDOWN_SECONDS = 60
 PROFANITY_WINDOW_SECONDS = 60
 PROFANITY_LIMIT = 3
+LINK_CONTEXT_WAIT_SECONDS = 6
+LINK_CONTEXT_MESSAGE_LIMIT = 4
+LINK_CONTEXT_SIGNAL_PREFIX = "[Контекст посилання]"
 MODERATOR_ROLE_ID = 1574481575054278717
 EMAIL_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 PHONE_PATTERN = re.compile(r"(?<!\w)\+\d[\d\s().-]{6,}\d(?!\w)")
@@ -177,6 +180,60 @@ def _is_gif_link(link: str) -> bool:
         for domain in GIF_HOSTS
     )
     return is_gif_provider or parsed.path.lower().endswith(".gif")
+
+
+async def collect_link_context(message: disnake.Message) -> list[str]:
+    await asyncio.sleep(LINK_CONTEXT_WAIT_SECONDS)
+    try:
+        before_messages = [
+            item
+            async for item in message.channel.history(
+                limit=LINK_CONTEXT_MESSAGE_LIMIT,
+                before=message,
+            )
+        ]
+        after_messages = [
+            item
+            async for item in message.channel.history(
+                limit=LINK_CONTEXT_MESSAGE_LIMIT,
+                after=message,
+                oldest_first=True,
+            )
+        ]
+    except disnake.HTTPException:
+        logger.exception(
+            "Не вдалося отримати контекст посилання "
+            "(guild_id=%s, channel_id=%s, message_id=%s)",
+            message.guild.id,
+            message.channel.id,
+            message.id,
+        )
+        return [
+            f"{LINK_CONTEXT_SIGNAL_PREFIX} Контекст не отримано через помилку Discord API."
+        ]
+
+    context_signals = []
+    for direction, surrounding_messages in (
+        ("до", reversed(before_messages)),
+        ("після", after_messages),
+    ):
+        for surrounding_message in surrounding_messages:
+            excerpt = sanitize_automod_content(
+                surrounding_message.content.strip()
+            )
+            if surrounding_message.attachments:
+                excerpt = (
+                    f"{excerpt}\n[Вкладень: "
+                    f"{len(surrounding_message.attachments)}]"
+                ).strip()
+            if not excerpt:
+                excerpt = "[повідомлення без тексту]"
+            context_signals.append(
+                f"{LINK_CONTEXT_SIGNAL_PREFIX} Контекст розмови {direction} "
+                "посилання (не доказ; не приписувати автору посилання): "
+                f"{excerpt[:300]}"
+            )
+    return context_signals
 
 
 def has_media_content(message: disnake.Message) -> bool:
@@ -793,6 +850,33 @@ class Admin(commands.Cog):
             )
             findings = result["findings"]
             uncertainties = result["uncertainties"]
+            has_link_context = any(
+                signal.startswith(LINK_CONTEXT_SIGNAL_PREFIX)
+                for signal in detector_signals
+            )
+            link_context_status = str(
+                result.get(
+                    "link_context",
+                    "unclear" if has_link_context else "not_applicable",
+                )
+            )
+            if (
+                has_link_context
+                and rule_ids == {"1.4"}
+                and link_context_status == "requested"
+            ):
+                return
+            if (
+                has_link_context
+                and rule_ids == {"1.4"}
+                and link_context_status in {"advertising", "unclear"}
+                and not findings
+                and not uncertainties
+            ):
+                uncertainties = [
+                    "Контекст навколо посилання потребує ручної перевірки."
+                ]
+                result = {**result, "uncertainties": uncertainties}
             if not findings and not uncertainties:
                 return
             actionable_findings = [
@@ -817,8 +901,52 @@ class Admin(commands.Cog):
                     )
             if timeout_recommendations:
                 timeout_minutes = max(timeout_recommendations)
+            visible_detector_signals = [
+                signal
+                for signal in detector_signals
+                if not signal.startswith(LINK_CONTEXT_SIGNAL_PREFIX)
+            ]
+            report_result = result
+            if has_link_context:
+                link_findings = [
+                    finding
+                    for finding in findings
+                    if finding["rule_id"] == "1.4"
+                ]
+                has_advertising_finding = any(
+                    finding["recommendation"] in {"warning", "timeout"}
+                    for finding in link_findings
+                )
+                link_status = (
+                    "Я переглянув контекст розмови; це схоже на рекламу."
+                    if has_advertising_finding
+                    or link_context_status == "advertising"
+                    else "Посилання надіслане на прохання; рекламу не підтверджено."
+                    if link_context_status == "requested"
+                    else "Я переглянув контекст розмови; оцінка посилання потребує ручної перевірки."
+                    if link_findings
+                    or uncertainties
+                    or link_context_status == "unclear"
+                    else "Я переглянув контекст розмови; рекламу не підтверджено."
+                )
+                display_findings = []
+                for finding in findings:
+                    display_finding = dict(finding)
+                    if finding["rule_id"] == "1.4":
+                        display_finding["reasoning"] = link_status
+                    display_findings.append(display_finding)
+                report_result = {
+                    **result,
+                    "summary": link_status,
+                    "findings": display_findings,
+                    "uncertainties": (
+                        ["Потрібна ручна перевірка контексту посилання."]
+                        if uncertainties
+                        else []
+                    ),
+                }
             report = self._format_analysis_embed(
-                result,
+                report_result,
                 [member],
                 warning_counts,
                 {"P1": member},
@@ -830,12 +958,13 @@ class Admin(commands.Cog):
             report.colour = disnake.Colour.orange()
             report.add_field(
                 name="Сигнали локальних детекторів",
-                value="\n".join(detector_signals)[:900] or "Сигналів немає.",
+                value="\n".join(visible_detector_signals)[:900]
+                or "Сигналів немає.",
                 inline=False,
             )
             details = [
                 f"Правило {finding['rule_id']}: {finding['reasoning']}"
-                for finding in findings
+                for finding in report_result["findings"]
             ]
             incident_reason = (
                 "; ".join(details)
@@ -867,7 +996,12 @@ class Admin(commands.Cog):
             )
             report.add_field(
                 name="Сигнали локальних детекторів",
-                value="\n".join(detector_signals)[:900] or "Сигналів немає.",
+                value="\n".join(
+                    signal
+                    for signal in detector_signals
+                    if not signal.startswith(LINK_CONTEXT_SIGNAL_PREFIX)
+                )[:900]
+                or "Сигналів немає.",
                 inline=False,
             )
             report.add_field(
@@ -1051,6 +1185,13 @@ class Admin(commands.Cog):
                     now + RULE_ALERT_COOLDOWN_SECONDS
                 )
         if active_candidates:
+            if "1.4" in active_candidates:
+                link_context = await collect_link_context(message)
+                if not link_context:
+                    link_context = [
+                        f"{LINK_CONTEXT_SIGNAL_PREFIX} Суміжних повідомлень не знайдено."
+                    ]
+                active_candidates["1.4"].extend(link_context)
             evidence_messages = [message]
             if "1.6" in active_candidates:
                 evidence_messages = [

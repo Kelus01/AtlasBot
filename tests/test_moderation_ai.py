@@ -34,7 +34,7 @@ class ModerationResultTests(unittest.TestCase):
         self.valid_rule_ids = _extract_rule_ids(read_moderation_rules())
 
     def test_accepts_findings_with_selected_author_and_message_evidence(self) -> None:
-        summary, findings, uncertainties = _validate_result(
+        summary, findings, uncertainties, link_context = _validate_result(
             self.payload,
             {"P1", "P2"},
             {1: "P1", 2: "P2"},
@@ -47,6 +47,7 @@ class ModerationResultTests(unittest.TestCase):
         self.assertEqual(findings[0]["recommendation"], "timeout")
         self.assertEqual(findings[0]["timeout_minutes"], 60)
         self.assertEqual(uncertainties, [])
+        self.assertEqual(link_context, "not_applicable")
 
     def test_warning_rules_override_ai_timeout_recommendation(self) -> None:
         self.payload["findings"][0].update(
@@ -55,7 +56,7 @@ class ModerationResultTests(unittest.TestCase):
             recommendation="timeout",
         )
 
-        _, findings, _ = _validate_result(
+        _, findings, _, _ = _validate_result(
             self.payload,
             {"P1"},
             {1: "P1"},
@@ -71,7 +72,7 @@ class ModerationResultTests(unittest.TestCase):
             recommendation="timeout",
         )
 
-        _, findings, _ = _validate_result(
+        _, findings, _, _ = _validate_result(
             self.payload,
             {"P1"},
             {1: "P1"},
@@ -122,6 +123,41 @@ class ModerationResultTests(unittest.TestCase):
                 {1: "P1"},
                 self.valid_rule_ids,
             )
+
+    def test_missing_link_context_defaults_to_manual_review(self) -> None:
+        payload = {
+            "summary": "Оцінка посилання потребує перевірки.",
+            "findings": [],
+            "uncertainties": [],
+        }
+
+        _, _, _, link_context = _validate_result(
+            payload,
+            {"P1"},
+            {1: "P1"},
+            {"1.4"},
+            link_context_applicable=True,
+        )
+
+        self.assertEqual(link_context, "unclear")
+
+    def test_accepts_requested_link_context(self) -> None:
+        payload = {
+            "summary": "Посилання надіслано на прохання.",
+            "findings": [],
+            "uncertainties": [],
+            "link_context": "requested",
+        }
+
+        _, _, _, link_context = _validate_result(
+            payload,
+            {"P1"},
+            {1: "P1"},
+            {"1.4"},
+            link_context_applicable=True,
+        )
+
+        self.assertEqual(link_context, "requested")
 
     def test_sanitizes_common_private_identifiers_before_ai_analysis(self) -> None:
         sanitized = sanitize_moderation_content(

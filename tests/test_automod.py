@@ -357,6 +357,10 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "cogs.admin.time.monotonic",
             side_effect=[0, 1, 2, 3, 4, 100, 304],
+        ), patch(
+            "cogs.admin.collect_link_context",
+            new_callable=AsyncMock,
+            return_value=[],
         ):
             for message in [
                 *flood_messages,
@@ -391,11 +395,77 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             content="Подивіться https://example.com",
         )
 
-        with patch("cogs.admin.time.monotonic", return_value=1):
+        with patch("cogs.admin.time.monotonic", return_value=1), patch(
+            "cogs.admin.collect_link_context",
+            new_callable=AsyncMock,
+            return_value=[],
+        ):
             await self.cog.on_message(message)
 
         self.cog._send_rule_alert.assert_awaited_once()
         self.assertIn("1.4", self.cog._send_rule_alert.await_args.args[2])
+        self.assertIn(
+            f"{admin_module.LINK_CONTEXT_SIGNAL_PREFIX} Суміжних повідомлень не знайдено.",
+            self.cog._send_rule_alert.await_args.args[2]["1.4"],
+        )
+
+    async def test_link_context_collects_four_sanitized_messages_each_side(self) -> None:
+        def make_context_message(message_id: int, content: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=message_id,
+                content=content,
+                attachments=[],
+            )
+
+        before_messages = [
+            make_context_message(14, "Чотири повідомлення тому"),
+            make_context_message(13, "Три повідомлення тому"),
+            make_context_message(12, "Два повідомлення тому"),
+            make_context_message(11, "Скинь посилання на https://example.com"),
+        ]
+        after_messages = [
+            make_context_message(21, "Так, ось відповідь"),
+            make_context_message(22, "Дякую!"),
+            make_context_message(23, "Ще повідомлення"),
+            make_context_message(24, "Останнє повідомлення"),
+        ]
+
+        class FakeChannel:
+            def __init__(self) -> None:
+                self.history_calls = []
+
+            def history(self, **kwargs):
+                self.history_calls.append(kwargs)
+                messages = (
+                    before_messages if "before" in kwargs else after_messages
+                )
+
+                async def iterate_messages():
+                    for item in messages:
+                        yield item
+
+                return iterate_messages()
+
+        channel = FakeChannel()
+        trigger = SimpleNamespace(
+            id=20,
+            guild=SimpleNamespace(id=1),
+            channel=channel,
+        )
+
+        with patch("cogs.admin.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            context = await admin_module.collect_link_context(trigger)
+
+        sleep.assert_awaited_once_with(admin_module.LINK_CONTEXT_WAIT_SECONDS)
+        self.assertEqual(len(channel.history_calls), 2)
+        self.assertEqual(
+            [call["limit"] for call in channel.history_calls],
+            [admin_module.LINK_CONTEXT_MESSAGE_LIMIT] * 2,
+        )
+        self.assertEqual(len(context), 8)
+        self.assertIn("Скинь посилання", context[0])
+        self.assertNotIn("https://example.com", context[0])
+        self.assertIn("Так, ось відповідь", context[4])
 
     async def test_support_tickets_are_excluded_from_all_automod(self) -> None:
         self.cog.moderation_alert_channel_id = 123
@@ -627,6 +697,201 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(user_id, member.id)
         self.assertEqual(message_ids, "[555]")
         self.assertIn("Правило 1.5", reason)
+
+    async def test_requested_link_with_no_action_does_not_create_report(self) -> None:
+        member = SimpleNamespace(id=3, display_name="Member", mention="<@3>")
+        guild = SimpleNamespace(
+            id=1,
+            get_member=lambda user_id: member if user_id == member.id else None,
+        )
+        message = SimpleNamespace(
+            id=555,
+            guild=guild,
+            author=SimpleNamespace(id=member.id),
+            channel=SimpleNamespace(id=2, name="general"),
+            content="https://example.com",
+            created_at=datetime.now(timezone.utc),
+            attachments=[],
+        )
+        analyzer = AsyncMock(
+            return_value={
+                "summary": "The link was requested.",
+                "findings": [
+                    {
+                        "participant": "P1",
+                        "rule_id": "1.4",
+                        "severity": "low",
+                        "reasoning": "A member asked for the link.",
+                        "evidence_ids": [1],
+                        "recommendation": "no_action",
+                    }
+                ],
+                "uncertainties": [],
+                "link_context": "requested",
+                "model": "test-model",
+                "elapsed": 0.1,
+            }
+        )
+        self.cog.moderation_alert_channel_id = 123
+
+        with patch("cogs.admin.analyze_messages", analyzer):
+            await self.cog._send_rule_alert(
+                message,
+                [message],
+                {
+                    "1.4": [
+                        "У повідомленні виявлено посилання, яке не схоже на GIF.",
+                        f"{admin_module.LINK_CONTEXT_SIGNAL_PREFIX} Контекст: прохання надати посилання.",
+                    ]
+                },
+            )
+
+        analyzer.assert_awaited_once()
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            incident_count = connection.execute(
+                "SELECT COUNT(*) FROM automod_incidents"
+            ).fetchone()[0]
+        self.assertEqual(incident_count, 1)
+
+    async def test_unclassified_link_without_findings_gets_manual_review_report(self) -> None:
+        member = SimpleNamespace(id=3, display_name="Member", mention="<@3>")
+        guild = SimpleNamespace(
+            id=1,
+            get_member=lambda user_id: member if user_id == member.id else None,
+            get_role=lambda role_id: None,
+        )
+
+        class FakeAlertChannel:
+            def __init__(self) -> None:
+                self.id = 123
+                self.guild = guild
+                self.send = AsyncMock()
+
+        alert_channel = FakeAlertChannel()
+        self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
+        self.cog.moderation_alert_channel_id = alert_channel.id
+        message = SimpleNamespace(
+            id=555,
+            guild=guild,
+            author=SimpleNamespace(id=member.id),
+            channel=SimpleNamespace(id=2, name="general"),
+            content="https://example.com",
+            created_at=datetime.now(timezone.utc),
+            attachments=[],
+            jump_url="https://discord.com/channels/1/2/555",
+        )
+        analyzer = AsyncMock(
+            return_value={
+                "summary": "No violations found.",
+                "findings": [],
+                "uncertainties": [],
+                "link_context": "unclear",
+                "model": "test-model",
+                "elapsed": 0.1,
+            }
+        )
+
+        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+            admin_module.disnake,
+            "TextChannel",
+            FakeAlertChannel,
+        ):
+            await self.cog._send_rule_alert(
+                message,
+                [message],
+                {
+                    "1.4": [
+                        "У повідомленні виявлено посилання, яке не схоже на GIF.",
+                        f"{admin_module.LINK_CONTEXT_SIGNAL_PREFIX} Контекст не дає чіткого висновку.",
+                    ]
+                },
+            )
+
+        alert_channel.send.assert_awaited_once()
+        embed = alert_channel.send.await_args.kwargs["embed"]
+        self.assertIn("ручної перевірки", embed.description or "")
+
+    async def test_link_report_uses_summary_without_revealing_context(self) -> None:
+        member = SimpleNamespace(id=3, display_name="Member", mention="<@3>")
+        guild = SimpleNamespace(
+            id=1,
+            get_member=lambda user_id: member if user_id == member.id else None,
+            get_role=lambda role_id: None,
+        )
+
+        class FakeAlertChannel:
+            def __init__(self) -> None:
+                self.id = 123
+                self.guild = guild
+                self.send = AsyncMock()
+
+        alert_channel = FakeAlertChannel()
+        self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
+        self.cog.moderation_alert_channel_id = alert_channel.id
+        private_context = "Скинь мені https://secret.example"
+        message = SimpleNamespace(
+            id=555,
+            guild=guild,
+            author=SimpleNamespace(id=member.id),
+            channel=SimpleNamespace(id=2, name="general"),
+            content="https://example.com",
+            created_at=datetime.now(timezone.utc),
+            attachments=[],
+            jump_url="https://discord.com/channels/1/2/555",
+        )
+        analyzer = AsyncMock(
+            return_value={
+                "summary": f"Контекст: {private_context}; можлива реклама.",
+                "findings": [
+                    {
+                        "participant": "P1",
+                        "rule_id": "1.4",
+                        "severity": "medium",
+                        "reasoning": f"Посилання надіслали після прохання: {private_context}.",
+                        "evidence_ids": [1],
+                        "recommendation": "timeout",
+                        "timeout_minutes": 60,
+                    }
+                ],
+                "uncertainties": [f"Перевірте, чи було прохання: {private_context}"],
+                "model": "test-model",
+                "elapsed": 0.1,
+            }
+        )
+
+        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+            admin_module.disnake,
+            "TextChannel",
+            FakeAlertChannel,
+        ):
+            await self.cog._send_rule_alert(
+                message,
+                [message],
+                {
+                    "1.4": [
+                        "У повідомленні виявлено посилання, яке не схоже на GIF.",
+                        f"{admin_module.LINK_CONTEXT_SIGNAL_PREFIX} {private_context}",
+                    ]
+                },
+            )
+
+        sent_embed = alert_channel.send.await_args.kwargs["embed"]
+        embed_text = " ".join(
+            [
+                sent_embed.description or "",
+                *(field.value for field in sent_embed.fields),
+            ]
+        )
+        self.assertIn(
+            "Я переглянув контекст розмови; це схоже на рекламу.",
+            embed_text,
+        )
+        self.assertNotIn(private_context, embed_text)
+        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+            reason = connection.execute(
+                "SELECT reason FROM automod_incidents WHERE id = 2"
+            ).fetchone()[0]
+        self.assertNotIn(private_context, reason)
 
 
 class AutomodDetectorTests(unittest.TestCase):

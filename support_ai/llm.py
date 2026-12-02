@@ -10,6 +10,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
+from .docs import retrieve_official_docs
+
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CONTEXT_FILE = Path(__file__).resolve().parent / "context.md"
@@ -88,45 +90,83 @@ def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str,
     if budget < 500:
         raise SupportAIError("Бюджет токенів налаштований некоректно.")
 
+    history = list(history)
     context = _load_context()
+    system_prompt = (
+        "Ти — ШІ-асистент техпідтримки Minecraft-сервера Testia. "
+        "Відповідай коротко та українською, спирайся на базу знань і не "
+        "вигадуй дані. Спершу використовуй уже надану інформацію, став не "
+        "більше двох уточнювальних питань за раз і пропонуй практичні "
+        "безпечні кроки. Для проблем запуску, підключення чи вильотів "
+        "з'ясовуй, чи є моди; якщо так — які саме, версію Minecraft і "
+        "завантажувача. Якщо передано витяги з офіційної документації, "
+        "використовуй їх лише коли вони стосуються проблеми та наведи "
+        "відповідне посилання. Якщо витягів немає, не стверджуй, що "
+        "перевірив документацію наживо. Не вигадуй URL і не радь "
+        "ризикованих змін без резервної копії. "
+        "Уважно враховуй усю передану історію чату, включно з відповідями "
+        "в embed-повідомленнях. Перед кожним уточненням перевір, чи користувач "
+        "вже відповів на це раніше. Вважай негативні відповіді (наприклад, "
+        "«ще не пробував») повноцінною інформацією та не став те саме питання "
+        "знову; запитай лише про результат нового кроку, який сам запропонував. "
+        "Якщо не можеш допомогти, потрібна перевірка "
+        "адміністратора або відповідь відсутня в базі знань, прямо порадь "
+        "натиснути кнопку «Почекати адміністратора» під повідомленням. "
+        "Обмежуй кожну відповідь приблизно 1500 символами. Нумеровані пункти "
+        "розділяй окремими рядками, не обрізай питання всередині."
+    )
+    max_doc_chars = max(
+        0,
+        budget * 4 - len(system_prompt) - len(context) - len(question) - 400,
+    )
+    official_docs = retrieve_official_docs(
+        question,
+        history,
+        max_chars=max_doc_chars,
+    )
     messages: list[dict[str, str]] = [
         {
             "role": "system",
-            "content": (
-                "Ти — ШІ-асистент техпідтримки Minecraft-сервера Testia. "
-                "Відповідай коротко та українською, спирайся на базу знань і не "
-                "вигадуй дані. Спершу використовуй уже надану інформацію, став не "
-                "більше двох уточнювальних питань за раз і пропонуй практичні "
-                "безпечні кроки. Для проблем запуску, підключення чи вильотів "
-                "з'ясовуй, чи є моди; якщо так — які саме, версію Minecraft і "
-                "завантажувача. Не радь ризикованих змін без резервної копії. "
-                "Уважно враховуй усю передану історію чату, включно з відповідями "
-                "в embed-повідомленнях. Перед кожним уточненням перевір, чи користувач "
-                "вже відповів на це раніше. Вважай негативні відповіді (наприклад, "
-                "«ще не пробував») повноцінною інформацією та не став те саме питання "
-                "знову; запитай лише про результат нового кроку, який сам запропонував. "
-                "Якщо не можеш допомогти, потрібна перевірка "
-                "адміністратора або відповідь відсутня в базі знань, прямо порадь "
-                "натиснути кнопку «Почекати адміністратора» під повідомленням. "
-                "Обмежуй кожну відповідь приблизно 1500 символами. Нумеровані пункти "
-                "розділяй окремими рядками, не обрізай питання всередині."
-            ),
+            "content": system_prompt,
         },
         {
             "role": "user",
             "content": "Правила техпідтримки:\n\n<rules>\n" + context + "\n</rules>",
         },
     ]
-
-    estimated_tokens = sum(max(1, (len(str(turn["content"])) + 3) // 4) for turn in history)
-    while estimated_tokens > budget and len(history) > 1:
-        history = history[1:]
-        estimated_tokens = sum(
-            max(1, (len(str(turn["content"])) + 3) // 4) for turn in history
+    if official_docs:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "Релевантні витяги з офіційної документації:\n\n"
+                    "<official_documentation>\n"
+                    f"{official_docs}\n"
+                    "</official_documentation>"
+                ),
+            }
         )
 
+    question_message = {"role": "user", "content": question}
+    fixed_tokens = sum(
+        max(1, (len(message["content"]) + 3) // 4)
+        for message in [*messages, question_message]
+    )
+    estimated_tokens = sum(
+        max(1, (len(turn["content"]) + 3) // 4)
+        for turn in history
+    )
+    while history and fixed_tokens + estimated_tokens > budget:
+        removed = history.pop(0)
+        estimated_tokens -= max(1, (len(removed["content"]) + 3) // 4)
+    if fixed_tokens > budget:
+        logger.warning(
+            "AI: базовий контекст перевищує бюджет токенів | estimated=%d | budget=%d",
+            fixed_tokens,
+            budget,
+        )
     messages.extend(history)
-    messages.append({"role": "user", "content": question})
+    messages.append(question_message)
 
     started = time.perf_counter()
     completion = None

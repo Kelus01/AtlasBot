@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 import disnake
@@ -14,8 +15,10 @@ OPEN_TICKET_CUSTOM_ID = "atlasbot:close-ticket"
 AI_ASSISTANT_CUSTOM_ID = "atlasbot:choose-ai"
 ADMIN_ASSISTANT_CUSTOM_ID = "atlasbot:choose-admin"
 HUMAN_ROLE_ID = 1574481575054278717
+MAX_OPEN_TICKETS_PER_USER = 3
 SERVER_INFO_COMMANDS = {"!serverinfo", "!server-info"}
 logger = logging.getLogger(__name__)
+_ticket_creation_locks: dict[int, asyncio.Lock] = {}
 
 
 def ticket_topic(owner_id: int, mode: str = "choice") -> str:
@@ -34,6 +37,18 @@ def parse_ticket_topic(topic: str | None) -> tuple[int | None, str]:
         return owner_id, mode
     except (IndexError, ValueError):
         return None, "none"
+
+
+def open_tickets_for_user(
+    category: disnake.CategoryChannel,
+    owner_id: int,
+) -> list[disnake.TextChannel]:
+    return [
+        channel
+        for channel in category.text_channels
+        if isinstance(channel, disnake.TextChannel)
+        and parse_ticket_topic(channel.topic)[0] == owner_id
+    ]
 
 
 def message_history_content(message: disnake.Message) -> str:
@@ -96,21 +111,6 @@ class TicketModal(disnake.ui.Modal):
             )
             return
 
-        existing_ticket = next(
-            (
-                channel
-                for channel in category.text_channels
-                if isinstance(channel, disnake.TextChannel)
-                and parse_ticket_topic(channel.topic)[0] == inter.author.id
-            ),
-            None,
-        )
-        if existing_ticket is not None:
-            await inter.edit_original_response(
-                f"У вас вже є відкритий тікет: {existing_ticket.mention}"
-            )
-            return
-
         subject = inter.text_values["ticket_subject"].strip()
         description = inter.text_values["ticket_description"].strip()
 
@@ -130,19 +130,33 @@ class TicketModal(disnake.ui.Modal):
             ),
         }
 
-        try:
-            ticket_channel = await guild.create_text_channel(
-                name=f"ticket-{inter.author.id}",
-                category=category,
+        creation_lock = _ticket_creation_locks.setdefault(
+            inter.author.id,
+            asyncio.Lock(),
+        )
+        async with creation_lock:
+            open_tickets = open_tickets_for_user(category, inter.author.id)
+            if len(open_tickets) >= MAX_OPEN_TICKETS_PER_USER:
+                await inter.edit_original_response(
+                    "У вас уже відкрито максимально дозволену кількість "
+                    f"тікетів ({MAX_OPEN_TICKETS_PER_USER}). Закрийте один, "
+                    "щоб створити новий."
+                )
+                return
+
+            try:
+                ticket_channel = await guild.create_text_channel(
+                    name=f"ticket-{inter.author.id}",
+                    category=category,
                     topic=ticket_topic(inter.author.id, "choice"),
-                overwrites=overwrites,
-                reason=f"Тікет підтримки для {inter.author}",
-            )
-        except disnake.HTTPException as error:
-            await inter.edit_original_response(
-                f"Не вдалося створити канал тікету: {error}"
-            )
-            return
+                    overwrites=overwrites,
+                    reason=f"Тікет підтримки для {inter.author}",
+                )
+            except disnake.HTTPException as error:
+                await inter.edit_original_response(
+                    f"Не вдалося створити канал тікету: {error}"
+                )
+                return
 
         embed = disnake.Embed(
             title=f"Тікет: {subject}",
@@ -303,7 +317,8 @@ class Support(commands.Cog):
             name="Як створити тікет",
             value=(
                 "Щоб створити тікет, натисніть кнопку «Створити тікет». "
-                "Потім оберіть ШІ-асистента або очікування адміністратора."
+                "Потім оберіть ШІ-асистента або очікування адміністратора. "
+                f"Можна мати до {MAX_OPEN_TICKETS_PER_USER} відкритих тікетів одночасно."
             ),
             inline=False,
         )
