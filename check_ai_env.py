@@ -4,7 +4,11 @@ import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from ai_gateway import (
+    AIGatewayError,
+    create_chat_completion,
+    load_ai_settings,
+)
 
 
 ROOT_DIR = Path(__file__).parent
@@ -25,33 +29,29 @@ def main() -> None:
     load_dotenv(ROOT_DIR / ".env")
 
     try:
-        base_url = get_required("LLM_BASE_URL")
-        api_key = get_required("LLM_API_KEY")
         model = get_required("LLM_MODEL")
-        timeout = float(os.getenv("LLM_TIMEOUT", "30"))
-    except (RuntimeError, ValueError) as exc:
+        max_tokens = int(os.getenv("LLM_MAX_TOKENS", "600"))
+        if max_tokens < 1:
+            raise ValueError("LLM_MAX_TOKENS має бути додатним числом")
+        settings = load_ai_settings()
+    except (AIGatewayError, RuntimeError, ValueError) as exc:
         print(f"Конфігурація помилкова: {exc}")
         return
 
     print(f"Перевірка моделі: {model}")
-    print(f"Ендпоінт: {base_url}")
-    print(f"Ключ задано: {'так' if api_key else 'ні'}")
-
+    print(f"Ендпоінт: {settings.base_url}")
+    print(f"Ключ задано: {'так' if settings.api_key else 'ні'}")
     started = time.perf_counter()
-    client = OpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=0,
-    )
     try:
-        response = client.chat.completions.create(
+        response = create_chat_completion(
             model=model,
             messages=[
                 {"role": "user", "content": "Відповідь одним словом: перевірка."}
             ],
-            max_tokens=int(os.getenv("LLM_MAX_TOKENS", "600")),
             temperature=0,
+            max_tokens=max_tokens,
+            operation="configuration_check",
+            settings=settings,
         )
         elapsed = round(time.perf_counter() - started, 3)
         answer = response.choices[0].message.content if response.choices else None
@@ -62,17 +62,8 @@ def main() -> None:
         print(f"Відповідь: {answer}")
         print(f"Причина завершення: {finish_reason}")
         print(f"Usage: {getattr(response, 'usage', None)}")
-    except APITimeoutError as exc:
-        print(f"Таймаут: {exc}")
-    except APIConnectionError as exc:
-        print(f"Помилка з'єднання: {exc}")
-    except APIStatusError as exc:
-        print(
-            f"HTTP помилка: status={exc.status_code}, "
-            f"code={getattr(exc, 'code', None)}, body={getattr(exc, 'body', None)!r}"
-        )
-    except Exception as exc:
-        print(f"Неочікувана помилка: {type(exc).__name__}: {exc}")
+    except AIGatewayError as exc:
+        print(f"Помилка AI-запиту ({exc.kind}): {exc}")
 
 
 if __name__ == "__main__":

@@ -29,11 +29,6 @@ class SupportDocumentationTests(unittest.TestCase):
             usage=SimpleNamespace(prompt_tokens=100),
         )
         create_completion = MagicMock(return_value=completion)
-        client = SimpleNamespace(
-            chat=SimpleNamespace(
-                completions=SimpleNamespace(create=create_completion)
-            )
-        )
         environment = {
             "LLM_MODEL": "test-model",
             "LLM_BASE_URL": "https://llm.example/v1",
@@ -46,8 +41,8 @@ class SupportDocumentationTests(unittest.TestCase):
 
         with patch.dict("os.environ", environment), patch.object(
             support_llm,
-            "_client",
-            return_value=client,
+            "create_chat_completion",
+            create_completion,
         ), patch.object(
             support_llm,
             "retrieve_official_docs",

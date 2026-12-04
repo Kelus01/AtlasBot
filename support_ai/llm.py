@@ -7,20 +7,14 @@ import os
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from ai_gateway import AIGatewayError, create_chat_completion
 
 from .docs import retrieve_official_docs
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
 CONTEXT_FILE = Path(__file__).resolve().parent / "context.md"
 
-load_dotenv(ROOT_DIR / ".env")
 logger = logging.getLogger(__name__)
-
-MAX_RETRIES = 2
-RETRY_DELAYS = (1.0, 2.5)
 
 
 class SupportAIError(Exception):
@@ -47,15 +41,6 @@ def _number_setting(name: str, default: str, *, minimum: float) -> float:
     return value
 
 
-def _client() -> OpenAI:
-    return OpenAI(
-        base_url=_setting("LLM_BASE_URL"),
-        api_key=_setting("LLM_API_KEY"),
-        timeout=_number_setting("LLM_TIMEOUT", "30", minimum=0.01),
-        max_retries=0,
-    )
-
-
 def _load_context() -> str:
     try:
         return CONTEXT_FILE.read_text(encoding="utf-8")
@@ -65,11 +50,9 @@ def _load_context() -> str:
 
 def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str, float]:
     model = _setting("LLM_MODEL")
-    base_url = _setting("LLM_BASE_URL")
     logger.info(
-        "AI: початок запиту | model=%s | base_url=%s | question_chars=%d",
+        "AI: початок запиту | model=%s | question_chars=%d",
         model,
-        base_url,
         len(question),
     )
     temperature = _number_setting("LLM_TEMPERATURE", "0.2", minimum=0)
@@ -169,71 +152,28 @@ def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str,
     messages.append(question_message)
 
     started = time.perf_counter()
-    completion = None
-    for attempt in range(MAX_RETRIES + 1):
-        try:
-            completion = _client().chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-            break
-        except APITimeoutError as exc:
-            logger.warning(
-                "AI: таймаут | attempt=%d/%d | %s",
-                attempt + 1,
-                MAX_RETRIES + 1,
-                exc,
-            )
-            if attempt < MAX_RETRIES:
-                time.sleep(RETRY_DELAYS[attempt])
-                continue
-            logger.error("AI: перевищено час очікування після повторів: %s", exc)
-            raise SupportAIError("Час очікування відповіді минув.") from exc
-        except APIConnectionError as exc:
-            logger.warning(
-                "AI: помилка з'єднання | attempt=%d/%d | %s",
-                attempt + 1,
-                MAX_RETRIES + 1,
-                exc,
-            )
-            if attempt < MAX_RETRIES:
-                time.sleep(RETRY_DELAYS[attempt])
-                continue
-            logger.error("AI: помилка з'єднання після повторів: %s", exc)
-            raise SupportAIError("Не вдалося з'єднатися із сервісом AI.") from exc
-        except APIStatusError as exc:
-            logger.error(
-                "AI: HTTP помилка | status=%s | code=%s | body=%r",
-                exc.status_code,
-                getattr(exc, "code", None),
-                getattr(exc, "body", None),
-            )
-            if exc.status_code in (429, 503) and attempt < MAX_RETRIES:
-                retry_delay = RETRY_DELAYS[attempt]
-                logger.warning(
-                    "AI: тимчасова помилка %s, повтор через %.1f c",
-                    exc.status_code,
-                    retry_delay,
-                )
-                time.sleep(retry_delay)
-                continue
-            if exc.status_code == 429:
-                raise SupportAIError(
-                    "Забагато запитів до AI-сервісу. Спробуйте трохи пізніше."
-                ) from exc
-            if exc.status_code == 503:
-                raise SupportAIError(
-                    "Модель тимчасово перевантажена. Спробуйте ще раз через хвилину."
-                ) from exc
-            raise SupportAIError("Сервіс AI тимчасово недоступний.") from exc
-        except Exception as exc:
-            logger.exception("AI: неочікувана помилка виклику моделі")
-            raise SupportAIError("Сервіс AI тимчасово недоступний.") from exc
-
-    if completion is None:
-        raise SupportAIError("Сервіс AI тимчасово недоступний.")
+    try:
+        completion = create_chat_completion(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            operation="support",
+        )
+    except AIGatewayError as exc:
+        support_messages = {
+            "configuration": "Помічник тимчасово не налаштований.",
+            "timeout": "Час очікування відповіді минув.",
+            "connection": "Не вдалося з'єднатися із сервісом AI.",
+            "rate_limit": "Забагато запитів до AI-сервісу. Спробуйте трохи пізніше.",
+            "unavailable": "Модель тимчасово перевантажена. Спробуйте ще раз через хвилину.",
+            "http": "Сервіс AI тимчасово недоступний.",
+            "request": "Сервіс AI тимчасово недоступний.",
+        }
+        message = support_messages[exc.kind]
+        if exc.setting == "LLM_TIMEOUT":
+            message = "Параметри помічника налаштовані некоректно."
+        raise SupportAIError(message) from exc
 
     if not completion.choices:
         logger.error("AI: провайдер повернув порожній choices")

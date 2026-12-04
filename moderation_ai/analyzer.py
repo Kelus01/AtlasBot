@@ -3,27 +3,22 @@
 import asyncio
 import json
 import logging
-import math
 import os
 import re
 import time
 from pathlib import Path
 from typing import TypedDict
 
-from dotenv import load_dotenv
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from ai_gateway import AIGatewayError, create_chat_completion
 
 from .policy import TIMEOUT_MINUTES_BY_SEVERITY, WARNING_RULE_IDS
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
 RULES_FILE = Path(__file__).resolve().parent / "rules.md"
 ANALYSIS_GUIDELINES_FILE = Path(__file__).resolve().parent / "analysis_guidelines.md"
 MAX_PROMPT_CHARS = 12_000
 RULE_ID_PATTERN = re.compile(r"^\*\*(1\.\d+)\.\*\*", re.MULTILINE)
 logger = logging.getLogger(__name__)
-
-load_dotenv(ROOT_DIR / ".env")
 
 
 class Finding(TypedDict):
@@ -179,15 +174,12 @@ def _analyze_sync(
     detector_signals: list[str] | None = None,
 ) -> AnalysisResult:
     model = _required_setting("LLM_MODEL")
-    base_url = _required_setting("LLM_BASE_URL")
-    api_key = _required_setting("LLM_API_KEY")
     try:
-        timeout = float(os.getenv("LLM_TIMEOUT", "60"))
         token_budget = int(os.getenv("LLM_TOKEN_BUDGET", "3000"))
     except ValueError as exc:
         raise ModerationAIError("Налаштування AI у .env мають некоректний формат.") from exc
-    if not math.isfinite(timeout) or timeout <= 0 or token_budget < 500:
-        raise ModerationAIError("Налаштування таймауту або бюджету токенів некоректні.")
+    if token_budget < 500:
+        raise ModerationAIError("Налаштування бюджету токенів некоректне.")
 
     rules = read_moderation_rules()
     valid_rule_ids = _extract_rule_ids(rules)
@@ -272,15 +264,9 @@ def _analyze_sync(
         len(selected_users),
         len(messages),
     )
-    client = OpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=0,
-    )
     started = time.perf_counter()
     try:
-        response = client.chat.completions.create(
+        response = create_chat_completion(
             model=model,
             messages=[
                 {
@@ -295,30 +281,24 @@ def _analyze_sync(
             ],
             temperature=0.1,
             max_tokens=1200,
+            operation="moderation",
+            default_timeout=60,
             response_format={"type": "json_object"},
         )
-    except APITimeoutError as exc:
-        logger.warning("Таймаут аналізу модерації")
-        raise ModerationAIError("AI-аналіз перевищив час очікування.") from exc
-    except APIConnectionError as exc:
-        logger.warning("Помилка з'єднання під час аналізу модерації: %s", exc)
-        raise ModerationAIError("Не вдалося з'єднатися з AI-сервісом.") from exc
-    except APIStatusError as exc:
-        logger.error(
-            "AI HTTP помилка під час аналізу: status=%s code=%s body=%r",
-            exc.status_code,
-            getattr(exc, "code", None),
-            getattr(exc, "body", None),
-        )
-        if exc.status_code == 429:
-            raise ModerationAIError(
-                "Перевищено ліміт AI-запитів. Спробуйте пізніше."
-            ) from exc
-        if exc.status_code == 503:
-            raise ModerationAIError(
-                "AI-сервіс тимчасово перевантажений. Спробуйте пізніше."
-            ) from exc
-        raise ModerationAIError("AI-сервіс не зміг виконати аналіз.") from exc
+    except AIGatewayError as exc:
+        moderation_messages = {
+            "configuration": "AI-аналіз не налаштований: перевірте змінні LLM у .env.",
+            "timeout": "AI-аналіз перевищив час очікування.",
+            "connection": "Не вдалося з'єднатися з AI-сервісом.",
+            "rate_limit": "Перевищено ліміт AI-запитів. Спробуйте пізніше.",
+            "unavailable": "AI-сервіс тимчасово перевантажений. Спробуйте пізніше.",
+            "http": "AI-сервіс не зміг виконати аналіз.",
+            "request": "AI-сервіс не зміг виконати аналіз.",
+        }
+        message = moderation_messages[exc.kind]
+        if exc.setting == "LLM_TIMEOUT":
+            message = "Налаштування таймауту AI некоректне."
+        raise ModerationAIError(message) from exc
 
     if not response.choices:
         raise ModerationAIError("AI не повернув звіт.")
