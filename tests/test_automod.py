@@ -11,6 +11,8 @@ import disnake
 
 import cogs.admin as admin_module
 import guild_config
+import moderation_ai.admin_features as admin_features
+import moderation_ai.admin_helpers as admin_helpers
 
 
 class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -28,6 +30,21 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_PATH",
             database_path,
         )
+        self.helpers_data_dir_patcher = patch.object(
+            admin_helpers,
+            "DATA_DIR",
+            Path(self.temp_dir.name),
+        )
+        self.helpers_database_patcher = patch.object(
+            admin_helpers,
+            "DATABASE_PATH",
+            database_path,
+        )
+        self.features_database_patcher = patch.object(
+            admin_features,
+            "DATABASE_PATH",
+            database_path,
+        )
         self.config_data_dir_patcher = patch.object(
             guild_config,
             "DATA_DIR",
@@ -40,10 +57,16 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         )
         self.data_dir_patcher.start()
         self.database_patcher.start()
+        self.helpers_data_dir_patcher.start()
+        self.helpers_database_patcher.start()
+        self.features_database_patcher.start()
         self.config_data_dir_patcher.start()
         self.config_database_patcher.start()
         self.addCleanup(self.data_dir_patcher.stop)
         self.addCleanup(self.database_patcher.stop)
+        self.addCleanup(self.helpers_data_dir_patcher.stop)
+        self.addCleanup(self.helpers_database_patcher.stop)
+        self.addCleanup(self.features_database_patcher.stop)
         self.addCleanup(self.config_data_dir_patcher.stop)
         self.addCleanup(self.config_database_patcher.stop)
         self.cog = admin_module.Admin(SimpleNamespace())
@@ -356,7 +379,10 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(6)
         ]
 
-        with patch("cogs.admin.time.monotonic", side_effect=range(1, 7)):
+        with patch(
+            "moderation_ai.admin_features.time.monotonic",
+            side_effect=range(1, 7),
+        ):
             for message in messages:
                 await self.cog.on_message(message)
 
@@ -402,10 +428,10 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         )
 
         with patch(
-            "cogs.admin.time.monotonic",
+            "moderation_ai.admin_features.time.monotonic",
             side_effect=[0, 1, 2, 3, 4, 100, 304],
         ), patch(
-            "cogs.admin.collect_link_context",
+            "moderation_ai.admin_features.collect_link_context",
             new_callable=AsyncMock,
             return_value=[],
         ):
@@ -442,8 +468,11 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             content="Подивіться https://example.com",
         )
 
-        with patch("cogs.admin.time.monotonic", return_value=1), patch(
-            "cogs.admin.collect_link_context",
+        with patch(
+            "moderation_ai.admin_features.time.monotonic",
+            return_value=1,
+        ), patch(
+            "moderation_ai.admin_features.collect_link_context",
             new_callable=AsyncMock,
             return_value=[],
         ):
@@ -500,7 +529,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             channel=channel,
         )
 
-        with patch("cogs.admin.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with patch("moderation_ai.admin_helpers.asyncio.sleep", new_callable=AsyncMock) as sleep:
             context = await admin_module.collect_link_context(trigger)
 
         sleep.assert_awaited_once_with(admin_module.LINK_CONTEXT_WAIT_SECONDS)
@@ -555,7 +584,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             embeds=[],
         )
 
-        with patch("cogs.admin.time.monotonic", return_value=1):
+        with patch("moderation_ai.admin_features.time.monotonic", return_value=1):
             await self.cog.on_message(message)
 
         self.cog._send_rule_alert.assert_not_awaited()
@@ -581,7 +610,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             embeds=[],
         )
 
-        with patch("cogs.admin.time.monotonic", return_value=1):
+        with patch("moderation_ai.admin_features.time.monotonic", return_value=1):
             await self.cog.on_message(message)
 
         self.cog._send_rule_alert.assert_awaited_once()
@@ -615,7 +644,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        with patch("cogs.admin.time.monotonic", return_value=1):
+        with patch("moderation_ai.admin_features.time.monotonic", return_value=1):
             await self.cog.on_message(message)
 
         self.cog._send_rule_alert.assert_not_awaited()
@@ -694,7 +723,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         }
         analyzer = AsyncMock(return_value=analyzer_result)
 
-        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+        with patch("moderation_ai.admin_features.analyze_messages", analyzer), patch.object(
             admin_module.disnake,
             "TextChannel",
             FakeAlertChannel,
@@ -781,7 +810,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         )
         self.configure_channels()
 
-        with patch("cogs.admin.analyze_messages", analyzer):
+        with patch("moderation_ai.admin_features.analyze_messages", analyzer):
             await self.cog._send_rule_alert(
                 message,
                 [message],
@@ -838,7 +867,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+        with patch("moderation_ai.admin_features.analyze_messages", analyzer), patch.object(
             admin_module.disnake,
             "TextChannel",
             FakeAlertChannel,
@@ -906,7 +935,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        with patch("cogs.admin.analyze_messages", analyzer), patch.object(
+        with patch("moderation_ai.admin_features.analyze_messages", analyzer), patch.object(
             admin_module.disnake,
             "TextChannel",
             FakeAlertChannel,

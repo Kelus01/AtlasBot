@@ -8,6 +8,8 @@ import disnake
 
 import cogs.admin as admin_module
 import guild_config
+import moderation_ai.admin_features as admin_features
+import moderation_ai.admin_helpers as admin_helpers
 
 
 class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -24,6 +26,21 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_PATH",
             Path(self.temp_dir.name) / "moderation.sqlite3",
         )
+        self.helpers_data_dir_patcher = patch.object(
+            admin_helpers,
+            "DATA_DIR",
+            Path(self.temp_dir.name),
+        )
+        self.helpers_database_patcher = patch.object(
+            admin_helpers,
+            "DATABASE_PATH",
+            Path(self.temp_dir.name) / "moderation.sqlite3",
+        )
+        self.features_database_patcher = patch.object(
+            admin_features,
+            "DATABASE_PATH",
+            Path(self.temp_dir.name) / "moderation.sqlite3",
+        )
         self.config_data_dir_patcher = patch.object(
             guild_config,
             "DATA_DIR",
@@ -36,10 +53,16 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.data_dir_patcher.start()
         self.database_patcher.start()
+        self.helpers_data_dir_patcher.start()
+        self.helpers_database_patcher.start()
+        self.features_database_patcher.start()
         self.config_data_dir_patcher.start()
         self.config_database_patcher.start()
         self.addCleanup(self.data_dir_patcher.stop)
         self.addCleanup(self.database_patcher.stop)
+        self.addCleanup(self.helpers_data_dir_patcher.stop)
+        self.addCleanup(self.helpers_database_patcher.stop)
+        self.addCleanup(self.features_database_patcher.stop)
         self.addCleanup(self.config_data_dir_patcher.stop)
         self.addCleanup(self.config_database_patcher.stop)
 
