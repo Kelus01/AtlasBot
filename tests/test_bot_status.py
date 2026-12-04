@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import disnake
 
 import cogs.admin as admin_module
+import guild_config
 
 
 class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -23,10 +24,24 @@ class BotStatusCommandTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_PATH",
             Path(self.temp_dir.name) / "moderation.sqlite3",
         )
+        self.config_data_dir_patcher = patch.object(
+            guild_config,
+            "DATA_DIR",
+            Path(self.temp_dir.name),
+        )
+        self.config_database_patcher = patch.object(
+            guild_config,
+            "DATABASE_PATH",
+            Path(self.temp_dir.name) / "moderation.sqlite3",
+        )
         self.data_dir_patcher.start()
         self.database_patcher.start()
+        self.config_data_dir_patcher.start()
+        self.config_database_patcher.start()
         self.addCleanup(self.data_dir_patcher.stop)
         self.addCleanup(self.database_patcher.stop)
+        self.addCleanup(self.config_data_dir_patcher.stop)
+        self.addCleanup(self.config_database_patcher.stop)
 
         self.bot = SimpleNamespace(
             add_view=Mock(),

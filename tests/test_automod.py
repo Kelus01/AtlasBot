@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import disnake
 
 import cogs.admin as admin_module
+import guild_config
 
 
 class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -27,10 +28,24 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             "DATABASE_PATH",
             database_path,
         )
+        self.config_data_dir_patcher = patch.object(
+            guild_config,
+            "DATA_DIR",
+            Path(self.temp_dir.name),
+        )
+        self.config_database_patcher = patch.object(
+            guild_config,
+            "DATABASE_PATH",
+            database_path,
+        )
         self.data_dir_patcher.start()
         self.database_patcher.start()
+        self.config_data_dir_patcher.start()
+        self.config_database_patcher.start()
         self.addCleanup(self.data_dir_patcher.stop)
         self.addCleanup(self.database_patcher.stop)
+        self.addCleanup(self.config_data_dir_patcher.stop)
+        self.addCleanup(self.config_database_patcher.stop)
         self.cog = admin_module.Admin(SimpleNamespace())
         with sqlite3.connect(database_path) as connection:
             connection.execute(
@@ -43,6 +58,38 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
                 VALUES (1, 2, 3, '[]', 'Правило 1.3: test', '2025-01-01T00:00:00+00:00', '["1.3"]')
                 """
             )
+
+    def configure_channels(self, automod_channel_id: int = 123) -> None:
+        self.cog.guild_configs[1] = guild_config.GuildConfig(
+            guild_id=1,
+            rules_channel_id=10,
+            chat_channel_id=20,
+            content_channel_id=30,
+            automod_channel_id=automod_channel_id,
+        )
+
+    async def test_set_channels_persists_settings_for_the_invoking_guild(self) -> None:
+        guild = SimpleNamespace(id=2)
+        channels = [
+            SimpleNamespace(id=channel_id, guild=guild, mention=f"<#{channel_id}>")
+            for channel_id in (20, 21, 22, 23)
+        ]
+        interaction = SimpleNamespace(
+            guild=guild,
+            author=SimpleNamespace(
+                guild_permissions=SimpleNamespace(manage_guild=True)
+            ),
+            response=SimpleNamespace(send_message=AsyncMock()),
+        )
+
+        await self.cog.set_channels.callback(self.cog, interaction, *channels)
+
+        config = self.cog.guild_configs[guild.id]
+        self.assertEqual(config.rules_channel_id, 20)
+        self.assertEqual(config.chat_channel_id, 21)
+        self.assertEqual(config.content_channel_id, 22)
+        self.assertEqual(config.automod_channel_id, 23)
+        self.assertIn("<#23>", interaction.response.send_message.await_args.args[0])
 
     @staticmethod
     def make_interaction() -> disnake.MessageInteraction:
@@ -185,7 +232,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         alert_channel = FakeAlertChannel()
         self.cog.bot = SimpleNamespace(get_channel=lambda _channel_id: alert_channel)
-        self.cog.moderation_alert_channel_id = alert_channel.id
+        self.configure_channels(alert_channel.id)
 
         with patch.object(self.cog, "_target_error", return_value=None), patch.object(
             admin_module.disnake,
@@ -285,7 +332,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "banned")
 
     async def test_flood_alert_triggers_at_threshold_and_obeys_cooldown(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         guild = SimpleNamespace(id=1)
@@ -295,7 +342,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             guild_permissions=SimpleNamespace(moderate_members=False),
         )
         channel = SimpleNamespace(
-            id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+            id=20,
             topic=None,
         )
         messages = [
@@ -319,7 +366,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(triggered_messages[-1], messages[4])
 
     async def test_flood_suppresses_all_automod_for_user_for_five_minutes(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         guild = SimpleNamespace(id=1)
@@ -329,7 +376,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             guild_permissions=SimpleNamespace(moderate_members=False),
         )
         flood_channel = SimpleNamespace(
-            id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+            id=20,
             topic=None,
         )
         flood_messages = [
@@ -377,7 +424,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_rule_candidates_generate_a_single_review_report(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         author = SimpleNamespace(
@@ -389,7 +436,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             guild=SimpleNamespace(id=1),
             author=author,
             channel=SimpleNamespace(
-                id=admin_module.GENERAL_CHAT_CHANNEL_ID,
+                id=20,
                 topic=None,
             ),
             content="Подивіться https://example.com",
@@ -468,7 +515,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Так, ось відповідь", context[4])
 
     async def test_support_tickets_are_excluded_from_all_automod(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         message = SimpleNamespace(
@@ -488,7 +535,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cog._send_rule_alert.assert_not_awaited()
 
     async def test_content_post_with_klipy_gif_link_is_not_flagged(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         message = SimpleNamespace(
@@ -499,7 +546,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
                 guild_permissions=SimpleNamespace(moderate_members=False),
             ),
             channel=SimpleNamespace(
-                id=admin_module.CONTENT_CHANNEL_ID,
+                id=30,
                 topic=None,
             ),
             content="https://klipy.com/gifs/waving-lizard",
@@ -514,7 +561,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cog._send_rule_alert.assert_not_awaited()
 
     async def test_text_only_content_post_triggers_offtopic_report(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         message = SimpleNamespace(
@@ -525,7 +572,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
                 guild_permissions=SimpleNamespace(moderate_members=False),
             ),
             channel=SimpleNamespace(
-                id=admin_module.CONTENT_CHANNEL_ID,
+                id=30,
                 topic=None,
             ),
             content="Просто текст без медіа",
@@ -541,7 +588,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1.7", self.cog._send_rule_alert.await_args.args[2])
 
     async def test_content_post_with_embedded_gif_is_not_flagged_as_offtopic(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         message = SimpleNamespace(
@@ -552,7 +599,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
                 guild_permissions=SimpleNamespace(moderate_members=False),
             ),
             channel=SimpleNamespace(
-                id=admin_module.CONTENT_CHANNEL_ID,
+                id=30,
                 topic=None,
             ),
             content="https://tenor.com/view/cat-123",
@@ -574,7 +621,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cog._send_rule_alert.assert_not_awaited()
 
     async def test_automod_ignores_channels_outside_the_two_configured_ids(self) -> None:
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
         self.cog._send_flood_alert = AsyncMock()
         self.cog._send_rule_alert = AsyncMock()
         message = SimpleNamespace(
@@ -618,7 +665,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         alert_channel = FakeAlertChannel()
         self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
-        self.cog.moderation_alert_channel_id = alert_channel.id
+        self.configure_channels(alert_channel.id)
         message = SimpleNamespace(
             id=555,
             guild=guild,
@@ -732,7 +779,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
                 "elapsed": 0.1,
             }
         )
-        self.cog.moderation_alert_channel_id = 123
+        self.configure_channels()
 
         with patch("cogs.admin.analyze_messages", analyzer):
             await self.cog._send_rule_alert(
@@ -769,7 +816,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         alert_channel = FakeAlertChannel()
         self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
-        self.cog.moderation_alert_channel_id = alert_channel.id
+        self.configure_channels(alert_channel.id)
         message = SimpleNamespace(
             id=555,
             guild=guild,
@@ -827,7 +874,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         alert_channel = FakeAlertChannel()
         self.cog.bot = SimpleNamespace(get_channel=lambda channel_id: alert_channel)
-        self.cog.moderation_alert_channel_id = alert_channel.id
+        self.configure_channels(alert_channel.id)
         private_context = "Скинь мені https://secret.example"
         message = SimpleNamespace(
             id=555,

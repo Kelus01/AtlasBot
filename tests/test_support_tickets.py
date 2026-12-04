@@ -3,9 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import disnake
-
 import cogs.support as support_module
+import guild_config
 
 
 class FakeTextChannel:
@@ -29,6 +28,12 @@ class FakeAuthor:
         return f"user-{self.id}"
 
 
+class FakeRole:
+    def __init__(self, role_id: int) -> None:
+        self.id = role_id
+        self.mention = f"<@&{role_id}>"
+
+
 class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
     def make_interaction(
         self,
@@ -36,7 +41,9 @@ class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
     ) -> tuple[SimpleNamespace, AsyncMock]:
         author = FakeAuthor(123)
         guild = SimpleNamespace(
-            get_channel=lambda channel_id: category,
+            id=1,
+            get_channel=lambda _channel_id: category,
+            get_role=FakeRole,
             create_text_channel=AsyncMock(),
             default_role=object(),
             me=object(),
@@ -52,6 +59,18 @@ class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         return interaction, guild.create_text_channel
+
+    @staticmethod
+    def make_support() -> SimpleNamespace:
+        return SimpleNamespace(
+            guild_configs={
+                1: guild_config.GuildConfig(
+                    guild_id=1,
+                    support_category_id=2,
+                    support_role_id=4,
+                )
+            }
+        )
 
     def test_counts_all_open_modes_for_only_the_owner(self) -> None:
         category = FakeCategoryChannel(
@@ -94,7 +113,7 @@ class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
                 FakeCategoryChannel,
             ),
         ):
-            await support_module.TicketModal(SimpleNamespace()).callback(interaction)
+            await support_module.TicketModal(self.make_support()).callback(interaction)
 
         create_channel.assert_not_awaited()
         interaction.edit_original_response.assert_awaited_once()
@@ -129,7 +148,7 @@ class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
                 FakeCategoryChannel,
             ),
         ):
-            await support_module.TicketModal(SimpleNamespace()).callback(interaction)
+            await support_module.TicketModal(self.make_support()).callback(interaction)
 
         create_channel.assert_awaited_once()
         self.assertEqual(new_ticket.send.await_count, 2)
@@ -169,10 +188,10 @@ class TicketLimitTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             await asyncio.gather(
-                support_module.TicketModal(SimpleNamespace()).callback(
+                support_module.TicketModal(self.make_support()).callback(
                     first_interaction
                 ),
-                support_module.TicketModal(SimpleNamespace()).callback(
+                support_module.TicketModal(self.make_support()).callback(
                     second_interaction
                 ),
             )

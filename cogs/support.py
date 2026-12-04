@@ -1,24 +1,28 @@
+from __future__ import annotations
+
 import asyncio
 import logging
+import sqlite3
 
 import disnake
 from disnake.ext import commands
 
+from guild_config import (
+    GuildConfig,
+    load_guild_configs,
+    update_guild_config,
+)
 from support_ai.llm import SupportAIError, ask_support
 
 
-GUILD_ID = 1572541450489430036
-CATEGORY_ID = 1574470842287530004
-TICKET_CHANNEL_ID = 1574471878259769344
 CREATE_TICKET_CUSTOM_ID = "atlasbot:create-ticket"
 OPEN_TICKET_CUSTOM_ID = "atlasbot:close-ticket"
 AI_ASSISTANT_CUSTOM_ID = "atlasbot:choose-ai"
 ADMIN_ASSISTANT_CUSTOM_ID = "atlasbot:choose-admin"
-HUMAN_ROLE_ID = 1574481575054278717
 MAX_OPEN_TICKETS_PER_USER = 3
 SERVER_INFO_COMMANDS = {"!serverinfo", "!server-info"}
 logger = logging.getLogger(__name__)
-_ticket_creation_locks: dict[int, asyncio.Lock] = {}
+_ticket_creation_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 
 def ticket_topic(owner_id: int, mode: str = "choice") -> str:
@@ -67,8 +71,8 @@ def message_history_content(message: disnake.Message) -> str:
 
 
 class TicketModal(disnake.ui.Modal):
-    def __init__(self, bot: commands.Bot) -> None:
-        self.bot = bot
+    def __init__(self, support: Support) -> None:
+        self.support = support
         components = [
             disnake.ui.TextInput(
                 label="Тема звернення",
@@ -104,10 +108,26 @@ class TicketModal(disnake.ui.Modal):
 
         await inter.response.defer(ephemeral=True)
 
-        category = guild.get_channel(CATEGORY_ID)
+        config = self.support.guild_configs.get(guild.id)
+        if (
+            config is None
+            or config.support_category_id is None
+            or config.support_role_id is None
+        ):
+            await inter.edit_original_response(
+                "Техпідтримка не налаштована. Попросіть адміністратора виконати /setup-support."
+            )
+            return
+        category = guild.get_channel(config.support_category_id)
         if not isinstance(category, disnake.CategoryChannel):
             await inter.edit_original_response(
-                "Не знайдено налаштовану категорію тікетів."
+                "Категорію тікетів не знайдено. Попросіть адміністратора перевірити /setup-support."
+            )
+            return
+        support_role = guild.get_role(config.support_role_id)
+        if support_role is None:
+            await inter.edit_original_response(
+                "Роль техпідтримки не знайдено. Попросіть адміністратора перевірити /setup-support."
             )
             return
 
@@ -122,6 +142,12 @@ class TicketModal(disnake.ui.Modal):
                 read_message_history=True,
                 attach_files=True,
             ),
+            support_role: disnake.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+            ),
             guild.me: disnake.PermissionOverwrite(
                 view_channel=True,
                 send_messages=True,
@@ -131,7 +157,7 @@ class TicketModal(disnake.ui.Modal):
         }
 
         creation_lock = _ticket_creation_locks.setdefault(
-            inter.author.id,
+            (guild.id, inter.author.id),
             asyncio.Lock(),
         )
         async with creation_lock:
@@ -284,7 +310,8 @@ class AIResponseView(disnake.ui.View):
 class Support(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._panel_checked = False
+        self.guild_configs: dict[int, GuildConfig] = load_guild_configs()
+        self._panel_checked: set[int] = set()
 
     async def cog_load(self) -> None:
         self.bot.add_view(CreateTicketView())
@@ -366,30 +393,30 @@ class Support(commands.Cog):
             )
 
     async def ensure_ticket_panel(self) -> None:
-        if self._panel_checked:
-            return
-        self._panel_checked = True
+        for guild in self.bot.guilds:
+            if guild.id in self._panel_checked:
+                continue
+            self._panel_checked.add(guild.id)
+            config = self.guild_configs.get(guild.id)
+            if config is None or config.support_ticket_channel_id is None:
+                continue
 
-        guild = self.bot.get_guild(GUILD_ID)
-        if guild is None:
-            return
+            channel = guild.get_channel(config.support_ticket_channel_id)
+            if not isinstance(channel, disnake.TextChannel):
+                continue
 
-        channel = guild.get_channel(TICKET_CHANNEL_ID)
-        if not isinstance(channel, disnake.TextChannel):
-            return
-
-        async for message in channel.history(limit=50):
-            if message.author.id == self.bot.user.id and any(
-                component.custom_id == CREATE_TICKET_CUSTOM_ID
-                for row in message.components
-                for component in row.children
-            ):
-                return
-
-        await channel.send(
-            embed=self.ticket_panel_embed(),
-            view=CreateTicketView(),
-        )
+            async for message in channel.history(limit=50):
+                if message.author.id == self.bot.user.id and any(
+                    component.custom_id == CREATE_TICKET_CUSTOM_ID
+                    for row in message.components
+                    for component in row.children
+                ):
+                    break
+            else:
+                await channel.send(
+                    embed=self.ticket_panel_embed(),
+                    view=CreateTicketView(),
+                )
 
     @commands.Cog.listener()
     async def on_message(self, message: disnake.Message) -> None:
@@ -545,8 +572,13 @@ class Support(commands.Cog):
 
         await channel.edit(topic=ticket_topic(owner_id, "human"))
 
-        role = inter.guild.get_role(HUMAN_ROLE_ID)
-        role_mention = role.mention if role else f"<@&{HUMAN_ROLE_ID}>"
+        config = self.guild_configs.get(inter.guild.id) if inter.guild else None
+        support_role = (
+            inter.guild.get_role(config.support_role_id)
+            if inter.guild and config and config.support_role_id
+            else None
+        )
+        role_mention = support_role.mention if support_role else "Адміністраціє"
         embed = disnake.Embed(
             title="Очікування адміністратора",
             description=(
@@ -596,16 +628,105 @@ class Support(commands.Cog):
         await self.ensure_ticket_panel()
 
     @commands.slash_command(
+        name="setup-support",
+        description="Налаштувати канали та роль техпідтримки",
+        default_member_permissions=disnake.Permissions(manage_guild=True),
+    )
+    async def setup_support(
+        self,
+        inter: disnake.ApplicationCommandInteraction,
+        ticket_channel: disnake.TextChannel,
+        ticket_category: disnake.CategoryChannel,
+        support_role: disnake.Role,
+    ) -> None:
+        guild = inter.guild
+        if guild is None:
+            await inter.response.send_message(
+                "Команду можна використовувати лише на сервері.",
+                ephemeral=True,
+            )
+            return
+        if not inter.author.guild_permissions.manage_guild:
+            await inter.response.send_message(
+                "Для налаштування техпідтримки потрібен дозвіл Manage Server.",
+                ephemeral=True,
+            )
+            return
+        if support_role.id == guild.default_role.id:
+            await inter.response.send_message(
+                "Для тікетів виберіть окрему роль підтримки, не @everyone.",
+                ephemeral=True,
+            )
+            return
+        if (
+            ticket_channel.guild.id != guild.id
+            or ticket_category.guild.id != guild.id
+            or support_role.guild.id != guild.id
+        ):
+            await inter.response.send_message(
+                "Канал, категорія та роль мають належати цьому серверу.",
+                ephemeral=True,
+            )
+            return
+        try:
+            config = update_guild_config(
+                guild.id,
+                support_ticket_channel_id=ticket_channel.id,
+                support_category_id=ticket_category.id,
+                support_role_id=support_role.id,
+            )
+        except sqlite3.Error:
+            logger.exception(
+                "Не вдалося зберегти налаштування техпідтримки (guild_id=%s)",
+                guild.id,
+            )
+            await inter.response.send_message(
+                "Не вдалося зберегти налаштування. Перевірте журнал бота.",
+                ephemeral=True,
+            )
+            return
+
+        self.guild_configs[guild.id] = config
+        self._panel_checked.discard(guild.id)
+        await inter.response.send_message(
+            "Техпідтримку налаштовано:\n"
+            f"• Панель тікетів: {ticket_channel.mention}\n"
+            f"• Категорія приватних тікетів: {ticket_category.name}\n"
+            f"• Роль підтримки: {support_role.mention}\n"
+            "Тепер виконайте /ticket-panel, щоб опублікувати панель.",
+            ephemeral=True,
+        )
+
+    @commands.slash_command(
         name="ticket-panel",
         description="Відправити повідомлення для створення тікетів",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(manage_guild=True),
     )
     async def ticket_panel(
         self,
         inter: disnake.ApplicationCommandInteraction,
     ) -> None:
-        channel = inter.guild.get_channel(TICKET_CHANNEL_ID)
+        guild = inter.guild
+        if guild is None:
+            await inter.response.send_message(
+                "Команду можна використовувати лише на сервері.",
+                ephemeral=True,
+            )
+            return
+        if not inter.author.guild_permissions.manage_guild:
+            await inter.response.send_message(
+                "Для публікації панелі потрібен дозвіл Manage Server.",
+                ephemeral=True,
+            )
+            return
+        config = self.guild_configs.get(guild.id)
+        if config is None or config.support_ticket_channel_id is None:
+            await inter.response.send_message(
+                "Техпідтримка не налаштована. Спочатку виконайте /setup-support.",
+                ephemeral=True,
+            )
+            return
+        channel = guild.get_channel(config.support_ticket_channel_id)
         if not isinstance(channel, disnake.TextChannel):
             await inter.response.send_message(
                 "Не знайдено канал для створення тікетів.",
@@ -628,7 +749,7 @@ class Support(commands.Cog):
         inter: disnake.MessageInteraction,
     ) -> None:
         if inter.component.custom_id == CREATE_TICKET_CUSTOM_ID:
-            await inter.response.send_modal(modal=TicketModal(self.bot))
+            await inter.response.send_modal(modal=TicketModal(self))
         elif inter.component.custom_id == OPEN_TICKET_CUSTOM_ID:
             await self.close_ticket(inter)
         elif inter.component.custom_id == AI_ASSISTANT_CUSTOM_ID:

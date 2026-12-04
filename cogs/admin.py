@@ -16,6 +16,12 @@ from urllib.parse import urlsplit
 import disnake
 from disnake.ext import commands
 
+from guild_config import (
+    GuildConfig,
+    ensure_config_table,
+    load_guild_configs,
+    update_guild_config,
+)
 from moderation_ai import ModerationAIError, analyze_messages, read_moderation_rules
 from moderation_ai.policy import (
     AUTOMOD_TIMEOUT_MINUTES,
@@ -26,11 +32,6 @@ from moderation_ai.policy import (
 )
 
 
-GUILD_ID = 1572541450489430036
-RULES_CHANNEL_ID = 1574470875124858993
-GENERAL_CHAT_CHANNEL_ID = 1574496227062583446
-CONTENT_CHANNEL_ID = 1576612823608463452
-AUTOMOD_CHANNEL_IDS = {GENERAL_CHAT_CHANNEL_ID, CONTENT_CHANNEL_ID}
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DATABASE_PATH = DATA_DIR / "moderation.sqlite3"
 MAX_REASON_LENGTH = 500
@@ -47,7 +48,6 @@ PROFANITY_LIMIT = 3
 LINK_CONTEXT_WAIT_SECONDS = 6
 LINK_CONTEXT_MESSAGE_LIMIT = 4
 LINK_CONTEXT_SIGNAL_PREFIX = "[Контекст посилання]"
-MODERATOR_ROLE_ID = 1574481575054278717
 EMAIL_PATTERN = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
 PHONE_PATTERN = re.compile(r"(?<!\w)\+\d[\d\s().-]{6,}\d(?!\w)")
 MENTION_PATTERN = re.compile(r"<@!?[0-9]{15,22}>")
@@ -414,14 +414,8 @@ class Admin(commands.Cog):
                             "UPDATE automod_incidents SET rule_ids = ? WHERE id = ?",
                             (json.dumps(sorted(legacy_rule_ids)), incident_id),
                         )
-        raw_alert_channel_id = os.getenv("MODERATION_ALERT_CHANNEL_ID", "").strip()
-        try:
-            self.moderation_alert_channel_id = (
-                int(raw_alert_channel_id) if raw_alert_channel_id else None
-            )
-        except ValueError:
-            self.moderation_alert_channel_id = None
-            logger.error("MODERATION_ALERT_CHANNEL_ID має бути числовим Discord ID")
+        ensure_config_table()
+        self.guild_configs: dict[int, GuildConfig] = load_guild_configs()
         self._flood_activity: dict[
             tuple[int, int, int], deque[tuple[float, disnake.Message]]
         ] = {}
@@ -430,7 +424,7 @@ class Admin(commands.Cog):
             tuple[int, int, int], deque[tuple[float, disnake.Message, int]]
         ] = {}
         self._rule_alerted_until: dict[tuple[int, int, int, str], float] = {}
-        self._automod_config_warned = False
+        self._automod_config_warned: set[int] = set()
         self._automod_alert_error_logged = False
 
     async def cog_load(self) -> None:
@@ -628,13 +622,33 @@ class Admin(commands.Cog):
         )
         return embed
 
+    def _configured_automod_channel_id(self, guild_id: int) -> int | None:
+        config = self.guild_configs.get(guild_id)
+        return config.automod_channel_id if config else None
+
+    def _automod_role_mention(
+        self,
+        guild: disnake.Guild,
+    ) -> tuple[str | None, disnake.AllowedMentions]:
+        config = self.guild_configs.get(guild.id)
+        role = (
+            guild.get_role(config.moderator_role_id)
+            if config and config.moderator_role_id
+            else None
+        )
+        if role is None:
+            return None, disnake.AllowedMentions.none()
+        return role.mention, disnake.AllowedMentions(roles=[role])
+
     async def _send_flood_alert(
         self,
         message: disnake.Message,
         triggered_messages: list[disnake.Message],
     ) -> None:
         guild = message.guild
-        alert_channel_id = self.moderation_alert_channel_id
+        alert_channel_id = (
+            self._configured_automod_channel_id(guild.id) if guild else None
+        )
         if guild is None or alert_channel_id is None:
             return
 
@@ -681,9 +695,7 @@ class Admin(commands.Cog):
                 not isinstance(alert_channel, disnake.TextChannel)
                 or alert_channel.guild.id != guild.id
             ):
-                raise ValueError(
-                    "MODERATION_ALERT_CHANNEL_ID must be a text channel in this guild"
-                )
+                raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
             with sqlite3.connect(DATABASE_PATH) as connection:
                 connection.execute(
@@ -739,16 +751,10 @@ class Admin(commands.Cog):
         )
         embed.set_footer(text=f"Automod incident #{incident_id}")
 
-        moderator_role = guild.get_role(MODERATOR_ROLE_ID)
-        content = moderator_role.mention if moderator_role else None
-        allowed_mentions = (
-            disnake.AllowedMentions(roles=[moderator_role])
-            if moderator_role
-            else disnake.AllowedMentions.none()
-        )
+        role_mention, allowed_mentions = self._automod_role_mention(guild)
         try:
             await alert_channel.send(
-                content=content,
+                content=role_mention,
                 embed=embed,
                 view=AutomodReviewView(
                     self,
@@ -783,7 +789,9 @@ class Admin(commands.Cog):
         candidate_signals: dict[str, list[str]],
     ) -> None:
         guild = message.guild
-        alert_channel_id = self.moderation_alert_channel_id
+        alert_channel_id = (
+            self._configured_automod_channel_id(guild.id) if guild else None
+        )
         if guild is None or alert_channel_id is None:
             return
         member = guild.get_member(message.author.id)
@@ -1058,9 +1066,7 @@ class Admin(commands.Cog):
                 not isinstance(alert_channel, disnake.TextChannel)
                 or alert_channel.guild.id != guild.id
             ):
-                raise ValueError(
-                    "MODERATION_ALERT_CHANNEL_ID must be a text channel in this guild"
-                )
+                raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
             with sqlite3.connect(DATABASE_PATH) as connection:
                 connection.execute(
@@ -1074,16 +1080,10 @@ class Admin(commands.Cog):
             return
 
         report.set_footer(text=f"{report.footer.text or ''} • Automod incident #{incident_id}")
-        moderator_role = guild.get_role(MODERATOR_ROLE_ID)
-        content = moderator_role.mention if moderator_role else None
-        allowed_mentions = (
-            disnake.AllowedMentions(roles=[moderator_role])
-            if moderator_role
-            else disnake.AllowedMentions.none()
-        )
+        role_mention, allowed_mentions = self._automod_role_mention(guild)
         try:
             await alert_channel.send(
-                content=content,
+                content=role_mention,
                 embed=report,
                 view=AutomodReviewView(
                     self,
@@ -1120,16 +1120,26 @@ class Admin(commands.Cog):
             return
         if is_support_ticket_channel(message.channel):
             return
-        if automod_scope_channel_id(message.channel) not in AUTOMOD_CHANNEL_IDS:
+        config = self.guild_configs.get(message.guild.id)
+        if (
+            config is None
+            or config.chat_channel_id is None
+            or config.content_channel_id is None
+            or config.automod_channel_id is None
+        ):
+            if message.guild.id not in self._automod_config_warned:
+                logger.warning(
+                    "Автомод не налаштований для сервера %s: виконайте /set-channels",
+                    message.guild.id,
+                )
+                self._automod_config_warned.add(message.guild.id)
+            return
+        if automod_scope_channel_id(message.channel) not in {
+            config.chat_channel_id,
+            config.content_channel_id,
+        }:
             return
         if message.author.guild_permissions.moderate_members:
-            return
-        if self.moderation_alert_channel_id is None:
-            if not self._automod_config_warned:
-                logger.warning(
-                    "Автомод вимкнений: задайте MODERATION_ALERT_CHANNEL_ID у .env"
-                )
-                self._automod_config_warned = True
             return
 
         key = (message.guild.id, message.channel.id, message.author.id)
@@ -1152,7 +1162,7 @@ class Admin(commands.Cog):
 
         candidates = detect_automod_candidates(message.content)
         if (
-            message.channel.id == CONTENT_CHANNEL_ID
+            automod_scope_channel_id(message.channel) == config.content_channel_id
             and not getattr(message.channel, "parent_id", None)
             and not has_media_content(message)
         ):
@@ -1738,11 +1748,13 @@ class Admin(commands.Cog):
         active_count: int,
     ) -> None:
         guild = inter.guild
-        alert_channel_id = self.moderation_alert_channel_id
+        alert_channel_id = (
+            self._configured_automod_channel_id(guild.id) if guild else None
+        )
         if guild is None or alert_channel_id is None:
             logger.error(
                 "Не вдалося надіслати повідомлення про поріг варнів: "
-                "guild або MODERATION_ALERT_CHANNEL_ID відсутній"
+                "не налаштовано канал автомоду для сервера"
             )
             return
 
@@ -1779,9 +1791,7 @@ class Admin(commands.Cog):
                 not isinstance(alert_channel, disnake.TextChannel)
                 or alert_channel.guild.id != guild.id
             ):
-                raise ValueError(
-                    "MODERATION_ALERT_CHANNEL_ID must be a text channel in this guild"
-                )
+                raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
             with sqlite3.connect(DATABASE_PATH) as connection:
                 connection.execute(
@@ -1811,16 +1821,10 @@ class Admin(commands.Cog):
             inline=False,
         )
         embed.set_footer(text=f"Ban review #{review_id}")
-        moderator_role = guild.get_role(MODERATOR_ROLE_ID)
-        content = moderator_role.mention if moderator_role else None
-        allowed_mentions = (
-            disnake.AllowedMentions(roles=[moderator_role])
-            if moderator_role
-            else disnake.AllowedMentions.none()
-        )
+        role_mention, allowed_mentions = self._automod_role_mention(guild)
         try:
             await alert_channel.send(
-                content=content,
+                content=role_mention,
                 embed=embed,
                 view=AutomodReviewView(self, include_ban=True, ban_only=True),
                 allowed_mentions=allowed_mentions,
@@ -1839,9 +1843,102 @@ class Admin(commands.Cog):
             )
 
     @commands.slash_command(
+        name="set-channels",
+        description="Налаштувати канали сервера для модерації",
+        default_member_permissions=disnake.Permissions(manage_guild=True),
+    )
+    async def set_channels(
+        self,
+        inter: disnake.ApplicationCommandInteraction,
+        rules: disnake.TextChannel,
+        chat: disnake.TextChannel,
+        content: disnake.TextChannel,
+        automod: disnake.TextChannel,
+        moderator_role: disnake.Role | None = None,
+    ) -> None:
+        guild = inter.guild
+        if guild is None:
+            await inter.response.send_message(
+                "Команду можна використовувати лише на сервері.",
+                ephemeral=True,
+            )
+            return
+        if not inter.author.guild_permissions.manage_guild:
+            await inter.response.send_message(
+                "Для налаштування каналів потрібен дозвіл Manage Server.",
+                ephemeral=True,
+            )
+            return
+        if any(
+            channel.guild.id != guild.id
+            for channel in (rules, chat, content, automod)
+        ):
+            await inter.response.send_message(
+                "Усі канали мають належати цьому серверу.",
+                ephemeral=True,
+            )
+            return
+        if moderator_role is not None and moderator_role.guild.id != guild.id:
+            await inter.response.send_message(
+                "Роль модераторів має належати цьому серверу.",
+                ephemeral=True,
+            )
+            return
+        if (
+            moderator_role is not None
+            and moderator_role.id == guild.default_role.id
+        ):
+            await inter.response.send_message(
+                "Для сповіщень виберіть окрему роль модераторів, не @everyone.",
+                ephemeral=True,
+            )
+            return
+        if automod.id in {chat.id, content.id}:
+            await inter.response.send_message(
+                "Канал звітів автомоду має бути окремим від каналів, які він перевіряє.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            changes = {
+                "rules_channel_id": rules.id,
+                "chat_channel_id": chat.id,
+                "content_channel_id": content.id,
+                "automod_channel_id": automod.id,
+            }
+            if moderator_role is not None:
+                changes["moderator_role_id"] = moderator_role.id
+            config = update_guild_config(guild.id, **changes)
+        except sqlite3.Error:
+            logger.exception(
+                "Не вдалося зберегти налаштування каналів (guild_id=%s)",
+                guild.id,
+            )
+            await inter.response.send_message(
+                "Не вдалося зберегти налаштування. Перевірте журнал бота.",
+                ephemeral=True,
+            )
+            return
+        self.guild_configs[guild.id] = config
+        self._automod_config_warned.discard(guild.id)
+        await inter.response.send_message(
+            "Канали налаштовано:\n"
+            f"• Правила: {rules.mention}\n"
+            f"• Спілкування: {chat.mention}\n"
+            f"• Контент: {content.mention}\n"
+            f"• Звіти автомоду: {automod.mention}"
+            + (
+                f"\n• Роль сповіщення: {moderator_role.mention}"
+                if moderator_role
+                else ""
+            ),
+            ephemeral=True,
+        )
+
+    @commands.slash_command(
         name="warn",
         description="Видати учаснику попередження",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def warn(
@@ -1910,7 +2007,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="warnings",
         description="Переглянути попередження учасника",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def warnings(
@@ -1973,7 +2069,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="publish-rules",
         description="Опублікувати правила модерації у визначеному каналі",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(manage_guild=True),
     )
     async def publish_rules(self, inter: disnake.ApplicationCommandInteraction) -> None:
@@ -1990,20 +2085,14 @@ class Admin(commands.Cog):
                 ephemeral=True,
             )
             return
-        try:
-            channel = guild.get_channel(RULES_CHANNEL_ID)
-            if channel is None:
-                channel = await self.bot.fetch_channel(RULES_CHANNEL_ID)
-        except disnake.HTTPException:
-            logger.exception(
-                "Не вдалося отримати канал правил (channel_id=%s)",
-                RULES_CHANNEL_ID,
-            )
+        config = self.guild_configs.get(guild.id)
+        if config is None or config.rules_channel_id is None:
             await inter.response.send_message(
-                "Не вдалося отримати визначений канал правил.",
+                "Канал правил не налаштований. Спочатку виконайте /set-channels.",
                 ephemeral=True,
             )
             return
+        channel = guild.get_channel(config.rules_channel_id)
         if (
             not isinstance(channel, disnake.TextChannel)
             or channel.guild.id != guild.id
@@ -2090,7 +2179,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="unwarn",
         description="Скасувати попередження за його номером",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def unwarn(
@@ -2140,7 +2228,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="timeout",
         description="Тимчасово обмежити учаснику можливість спілкуватися",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def timeout(
@@ -2173,7 +2260,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="untimeout",
         description="Зняти таймаут з учасника",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def untimeout(
@@ -2199,7 +2285,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="kick",
         description="Вигнати учасника із сервера",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(kick_members=True),
     )
     async def kick(
@@ -2225,7 +2310,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="ban",
         description="Заблокувати учаснику доступ до сервера",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(ban_members=True),
     )
     async def ban(
@@ -2254,7 +2338,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="unban",
         description="Зняти блокування з користувача за його Discord ID",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(ban_members=True),
     )
     async def unban(
@@ -2299,7 +2382,6 @@ class Admin(commands.Cog):
     @commands.slash_command(
         name="analyze-chat",
         description="AI-аналіз каналу; текст передається налаштованому AI API",
-        guild_ids=[GUILD_ID],
         default_member_permissions=disnake.Permissions(moderate_members=True),
     )
     async def analyze_chat(
