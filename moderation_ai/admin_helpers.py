@@ -68,9 +68,15 @@ PHONE_PATTERN = re.compile(r"(?<!\w)\+\d[\d\s().-]{6,}\d(?!\w)")
 MENTION_PATTERN = re.compile(r"<@!?[0-9]{15,22}>")
 
 
+DOMAIN_PATTERN = (
+    r"(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,63}"
+    r"(?::\d{1,5})?(?:/[^\s<>()]*)?"
+)
+
+
 URL_PATTERN = re.compile(
     r"(?:https?://|www\.)[^\s<>()]+|discord(?:app)?\.com/invite/[^\s<>()]+|"
-    r"discord\.gg/[^\s<>()]+",
+    r"discord\.gg/[^\s<>()]+|(?<![\w@.-])" + DOMAIN_PATTERN,
     re.IGNORECASE,
 )
 
@@ -88,8 +94,10 @@ PROFANITY_PATTERN = re.compile(
 IDENTITY_GROUP_PATTERN = re.compile(
     r"\b(?:національн\w*|национальн\w*|росіян\w*|россиян\w*|українц\w*|"
     r"украинц\w*|мігрант\w*|мигрант\w*|жінк\w*|женщин\w*|чоловік\w*|"
-    r"мужчин\w*|євр\w*|евре\w*|мусульман\w*|ром\w*|циган\w*|гей\w*|"
-    r"лесбіян\w*|трансгендер\w*|інвалід\w*|инвалид\w*)\b",
+    r"мужчин\w*|євр(?:е[йїївямиях]|ейськ)\w*|"
+    r"евре(?:й|и|ев|ям|ями|ях)\w*|еврейск\w*|мусульман\w*|"
+    r"ром(?:и|ів|ам|ами|ах|ськ\w*)?|циган\w*|гей\w*|лесбіян\w*|"
+    r"трансгендер\w*|інвалід\w*|инвалид\w*)\b",
     re.IGNORECASE,
 )
 
@@ -97,7 +105,24 @@ IDENTITY_GROUP_PATTERN = re.compile(
 DISCRIMINATION_HOSTILITY_PATTERN = re.compile(
     r"\b(?:ненавид\w*|гнати\w*|вигнати\w*|изгнать\w*|нижч\w*|низш\w*|"
     r"неповноцін\w*|неполноцен\w*|знищ\w*|уничтож\w*|заборонити\w*|"
-    r"запретить\w*|туп\w*)\b",
+    r"запретить\w*|туп(?:ий|а|е|і|ого|ому|ою|им|ими|их|ой|ая|ое|ые|ую|ым|ых))\b",
+    re.IGNORECASE,
+)
+
+
+TARGETED_INSULT_PATTERN = re.compile(
+    r"\b(?:ти|ви|тебе|тобі|вас|ты|тебя)\b[^\n]{0,40}\b"
+    r"(?:дебіл\w*|дебил\w*|ідіот\w*|идиот\w*|кретин\w*|"
+    r"мудак\w*|урод\w*)\b",
+    re.IGNORECASE,
+)
+
+
+PERSONAL_THREAT_PATTERN = re.compile(
+    r"\b(?:знайду|найду|отыщу)\b[^\n]{0,40}\b(?:де|где)\b[^\n]{0,20}"
+    r"\b(?:ти|ты)\b[^\n]{0,20}\b(?:живеш|живёшь|живешь)\b|"
+    r"\b(?:знаю|узнаю)\b[^\n]{0,30}\bгде\b[^\n]{0,15}"
+    r"\b(?:ты|тебя)\b[^\n]{0,20}\b(?:живёшь|живешь)\b",
     re.IGNORECASE,
 )
 
@@ -166,6 +191,13 @@ def sanitize_automod_content(content: str) -> str:
 
 def detect_automod_candidates(content: str) -> dict[str, list[str]]:
     candidates: dict[str, list[str]] = {}
+    if (
+        TARGETED_INSULT_PATTERN.search(content)
+        or PERSONAL_THREAT_PATTERN.search(content)
+    ):
+        candidates["1.1"] = [
+            "Виявлено можливу особисту образу або погрозу; потрібна оцінка контексту."
+        ]
     if extract_non_gif_links(content):
         candidates["1.4"] = [
             "У повідомленні виявлено посилання, яке не схоже на GIF."

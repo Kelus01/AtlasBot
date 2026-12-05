@@ -1001,6 +1001,44 @@ class AutomodDetectorTests(unittest.TestCase):
         self.assertNotIn("+380 50 123 45 67", sanitized)
         self.assertNotIn("https://example.com", sanitized)
 
+    def test_detects_targeted_insults_and_personal_threats(self) -> None:
+        for content in (
+            "Ти дебіл конченний.",
+            "Знайду де ти живеш.",
+            "Знаю, где ты живешь.",
+        ):
+            with self.subTest(content=content):
+                self.assertIn(
+                    "1.1",
+                    admin_module.detect_automod_candidates(content),
+                )
+
+    def test_detects_bare_domain_links_and_sanitizes_them(self) -> None:
+        content = "Заходьте на play.mysrv.net, там сервер!"
+
+        self.assertIn("play.mysrv.net", admin_module.extract_non_gif_links(content))
+        self.assertIn("1.4", admin_module.detect_automod_candidates(content))
+        self.assertNotIn(
+            "play.mysrv.net",
+            admin_module.sanitize_automod_content(content),
+        )
+
+    def test_avoids_common_word_matches_in_discrimination_detector(self) -> None:
+        for content in (
+            "Роман, глянь ромашку… там тупик.",
+            "Європа тупо краща.",
+        ):
+            with self.subTest(content=content):
+                self.assertNotIn(
+                    "1.3",
+                    admin_module.detect_automod_candidates(content),
+                )
+
+        self.assertIn(
+            "1.3",
+            admin_module.detect_automod_candidates("Ненавиджу євреїв."),
+        )
+
     def test_counts_repeated_profanity_for_excessive_language_trigger(self) -> None:
         self.assertEqual(
             admin_module.count_profanity_matches("бля, сука, fuck"),
