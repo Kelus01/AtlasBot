@@ -8,6 +8,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 import disnake
 from disnake.ext import commands
+from db_utils import db_connection
 from guild_config import update_guild_config
 from moderation_ai import ModerationAIError, analyze_messages
 from moderation_ai.policy import AUTOMOD_TIMEOUT_MINUTES, BASE_AUTOMOD_TIMEOUT_MINUTES, WARNING_THRESHOLD, moderation_actions_for_rules, scale_timeout_for_warnings
@@ -38,7 +39,7 @@ class AdminAutoModMixin:
     @staticmethod
     def _active_warning_counts(guild_id: int, user_ids: list[int]) -> dict[int, int]:
         placeholders = ",".join("?" for _ in user_ids)
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             rows = connection.execute(
                 f"""
                 SELECT user_id, COUNT(*)
@@ -92,7 +93,7 @@ class AdminAutoModMixin:
         active_warnings = warning_counts.get(message.author.id, 0)
         timeout_minutes = scale_timeout_for_warnings(15, active_warnings)
         message_ids = [item.id for item in triggered_messages]
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO automod_incidents
@@ -125,7 +126,7 @@ class AdminAutoModMixin:
             ):
                 raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (incident_id,),
@@ -197,7 +198,7 @@ class AdminAutoModMixin:
             )
             self._automod_alert_error_logged = False
         except disnake.HTTPException:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (incident_id,),
@@ -463,7 +464,7 @@ class AdminAutoModMixin:
             )
 
         message_ids = [item.id for item in triggered_messages]
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO automod_incidents
@@ -496,7 +497,7 @@ class AdminAutoModMixin:
             ):
                 raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (incident_id,),
@@ -522,7 +523,7 @@ class AdminAutoModMixin:
                 allowed_mentions=allowed_mentions,
             )
         except disnake.HTTPException:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (incident_id,),
@@ -686,7 +687,7 @@ class AdminAutoModMixin:
 
         incident_id = int(incident_match.group(1))
         await inter.response.defer(ephemeral=True)
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             connection.row_factory = sqlite3.Row
             incident = connection.execute(
                 """
@@ -762,7 +763,7 @@ class AdminAutoModMixin:
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if action == "timeout" and target is not None:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 cursor = connection.execute(
                     """
                     UPDATE automod_incidents
@@ -782,7 +783,7 @@ class AdminAutoModMixin:
                     reason=f"Автомод: {incident['reason']} Інцидент #{incident_id}.",
                 )
             except disnake.Forbidden:
-                with sqlite3.connect(DATABASE_PATH) as connection:
+                with db_connection(DATABASE_PATH) as connection:
                     connection.execute(
                         "UPDATE automod_incidents SET status = 'pending' WHERE id = ?",
                         (incident_id,),
@@ -796,7 +797,7 @@ class AdminAutoModMixin:
                 )
                 return
             except disnake.HTTPException:
-                with sqlite3.connect(DATABASE_PATH) as connection:
+                with db_connection(DATABASE_PATH) as connection:
                     connection.execute(
                         "UPDATE automod_incidents SET status = 'pending' WHERE id = ?",
                         (incident_id,),
@@ -809,7 +810,7 @@ class AdminAutoModMixin:
                     content="Не вдалося застосувати таймаут через помилку Discord API."
                 )
                 return
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     """
                     UPDATE automod_incidents
@@ -824,7 +825,7 @@ class AdminAutoModMixin:
             )
             final_status = "таймаут застосовано"
         elif action == "warning" and target is not None:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 cursor = connection.execute(
                     """
                     UPDATE automod_incidents
@@ -881,7 +882,7 @@ class AdminAutoModMixin:
                 )
             final_status = "варн видано"
         else:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 cursor = connection.execute(
                     """
                     UPDATE automod_incidents
@@ -979,7 +980,7 @@ class AdminAutoModMixin:
 
         incident_id = int(incident_match.group(1))
         await inter.response.defer(ephemeral=True)
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             connection.row_factory = sqlite3.Row
             incident = connection.execute(
                 """
@@ -1035,7 +1036,7 @@ class AdminAutoModMixin:
             await inter.edit_original_response(content=target_error)
             return
 
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 UPDATE automod_incidents SET status = 'ban_processing'
@@ -1056,7 +1057,7 @@ class AdminAutoModMixin:
         try:
             await target.ban(reason=ban_reason[:MAX_REASON_LENGTH], clean_history_duration=0)
         except disnake.Forbidden:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'approved' WHERE id = ?",
                     (incident_id,),
@@ -1067,7 +1068,7 @@ class AdminAutoModMixin:
             )
             return
         except disnake.HTTPException:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'approved' WHERE id = ?",
                     (incident_id,),
@@ -1078,7 +1079,7 @@ class AdminAutoModMixin:
             )
             return
 
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             connection.execute(
                 "UPDATE automod_incidents SET status = 'banned' WHERE id = ?",
                 (incident_id,),
@@ -1125,7 +1126,7 @@ class AdminAutoModMixin:
             f"Ручне попередження #{warning_id}; досягнуто "
             f"{active_count} активних попереджень."
         )
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO automod_incidents
@@ -1156,7 +1157,7 @@ class AdminAutoModMixin:
             ):
                 raise ValueError("Configured AutoMod channel must be in this guild")
         except (disnake.HTTPException, ValueError):
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (review_id,),
@@ -1193,7 +1194,7 @@ class AdminAutoModMixin:
                 allowed_mentions=allowed_mentions,
             )
         except disnake.HTTPException:
-            with sqlite3.connect(DATABASE_PATH) as connection:
+            with db_connection(DATABASE_PATH) as connection:
                 connection.execute(
                     "UPDATE automod_incidents SET status = 'alert_failed' WHERE id = ?",
                     (review_id,),

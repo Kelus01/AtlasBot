@@ -450,6 +450,7 @@ class Support(commands.Cog):
                 answer, model, elapsed = await ask_support(
                     message.content,
                     history,
+                    user_id=message.author.id,
                 )
             except SupportAIError as error:
                 await message.reply(error.message, mention_author=False)
@@ -514,7 +515,8 @@ class Support(commands.Cog):
                         "Користувач створив тікет і обрав ШІ-асистента. "
                         "Проаналізуй опис тікету та почни діалог:\n"
                         f"{initial_request}"
-                    )
+                    ),
+                    user_id=inter.author.id,
                 )
             except SupportAIError as error:
                 await channel.send(

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ai_gateway import AIGatewayError, create_chat_completion
 
+from ai_usage import AICallLimitError, reserve_ai_attempt
 from .docs import retrieve_official_docs
 
 
@@ -48,7 +49,11 @@ def _load_context() -> str:
         raise SupportAIError("Не вдалося завантажити базу знань.") from exc
 
 
-def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str, float]:
+def _call_model(
+    question: str,
+    history: list[dict[str, str]],
+    user_id: int,
+) -> tuple[str, str, float]:
     model = _setting("LLM_MODEL")
     logger.info(
         "AI: початок запиту | model=%s | question_chars=%d",
@@ -151,6 +156,24 @@ def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str,
     messages.extend(history)
     messages.append(question_message)
 
+    attempt_count = 0
+
+    def reserve_attempt() -> None:
+        nonlocal attempt_count
+        try:
+            reserve_ai_attempt(
+                user_id,
+                check_cooldown=attempt_count == 0,
+            )
+        except AICallLimitError as exc:
+            raise SupportAIError(str(exc)) from exc
+        except ValueError as exc:
+            logger.exception("AI: некоректно налаштовані ліміти запитів")
+            raise SupportAIError(
+                "Ліміти помічника налаштовані некоректно."
+            ) from exc
+        attempt_count += 1
+
     started = time.perf_counter()
     try:
         completion = create_chat_completion(
@@ -159,7 +182,10 @@ def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str,
             temperature=temperature,
             max_tokens=max_tokens,
             operation="support",
+            before_attempt=reserve_attempt,
         )
+    except SupportAIError:
+        raise
     except AIGatewayError as exc:
         support_messages = {
             "configuration": "Помічник тимчасово не налаштований.",
@@ -202,6 +228,8 @@ def _call_model(question: str, history: list[dict[str, str]]) -> tuple[str, str,
 async def ask_support(
     question: str,
     history: list[dict[str, str]] | None = None,
+    *,
+    user_id: int,
 ) -> tuple[str, str, float]:
     """Викликати модель поза циклом event loop Discord."""
-    return await asyncio.to_thread(_call_model, question, history or [])
+    return await asyncio.to_thread(_call_model, question, history or [], user_id)

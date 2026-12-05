@@ -29,6 +29,7 @@ class AIGatewayTests(unittest.TestCase):
                 completions=SimpleNamespace(create=create),
             )
         )
+        reserved_attempts: list[None] = []
 
         with (
             patch.dict(os.environ, self.environment, clear=True),
@@ -41,6 +42,7 @@ class AIGatewayTests(unittest.TestCase):
                 temperature=0,
                 max_tokens=20,
                 operation="test",
+                before_attempt=lambda: reserved_attempts.append(None),
             )
 
         self.assertIs(result, completion)
@@ -51,6 +53,7 @@ class AIGatewayTests(unittest.TestCase):
             max_retries=0,
         )
         self.assertEqual(create.call_count, 2)
+        self.assertEqual(len(reserved_attempts), 2)
         sleep.assert_called_once_with(1.0)
 
     def test_rejects_non_positive_timeout(self) -> None:
@@ -94,6 +97,7 @@ class AIGatewayTests(unittest.TestCase):
                 max_tokens=20,
                 operation="test",
                 response_format={"type": "json_object"},
+                before_attempt=lambda: None,
             )
 
         self.assertIs(result, completion)
@@ -103,6 +107,32 @@ class AIGatewayTests(unittest.TestCase):
             {"type": "json_object"},
         )
         sleep.assert_called_once_with(1.0)
+
+    def test_gateway_uses_daily_budget_reserver_by_default(self) -> None:
+        completion = SimpleNamespace(choices=[])
+        client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=MagicMock(return_value=completion),
+                ),
+            )
+        )
+
+        with (
+            patch.dict(os.environ, self.environment, clear=True),
+            patch("ai_gateway.OpenAI", return_value=client),
+            patch("ai_gateway.reserve_ai_attempt") as reserve,
+        ):
+            result = create_chat_completion(
+                model="test-model",
+                messages=[{"role": "user", "content": "Hello"}],
+                temperature=0,
+                max_tokens=20,
+                operation="test",
+            )
+
+        self.assertIs(result, completion)
+        reserve.assert_called_once_with()
 
 
 if __name__ == "__main__":

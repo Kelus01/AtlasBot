@@ -9,6 +9,7 @@ from ai_gateway import (
     create_chat_completion,
     load_ai_settings,
 )
+from ai_usage import AICallLimitError
 
 
 ROOT_DIR = Path(__file__).parent
@@ -62,6 +63,8 @@ def main() -> None:
         print(f"Відповідь: {answer}")
         print(f"Причина завершення: {finish_reason}")
         print(f"Usage: {getattr(response, 'usage', None)}")
+    except AICallLimitError as exc:
+        print(f"Ліміт запитів: {exc}")
     except AIGatewayError as exc:
         print(f"Помилка AI-запиту ({exc.kind}): {exc}")
 

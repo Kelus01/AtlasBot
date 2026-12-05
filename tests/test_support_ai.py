@@ -28,7 +28,15 @@ class SupportDocumentationTests(unittest.TestCase):
             ],
             usage=SimpleNamespace(prompt_tokens=100),
         )
-        create_completion = MagicMock(return_value=completion)
+
+        def call_gateway(**kwargs: object) -> object:
+            before_attempt = kwargs.get("before_attempt")
+            if not callable(before_attempt):
+                raise AssertionError("Gateway must reserve the model attempt.")
+            before_attempt()
+            return completion
+
+        create_completion = MagicMock(side_effect=call_gateway)
         environment = {
             "LLM_MODEL": "test-model",
             "LLM_BASE_URL": "https://llm.example/v1",
@@ -47,12 +55,20 @@ class SupportDocumentationTests(unittest.TestCase):
             support_llm,
             "retrieve_official_docs",
             return_value="[Crash Reports] https://docs.fabricmc.net/players/troubleshooting/crash-reports",
-        ):
+        ), patch.object(
+            support_llm,
+            "reserve_ai_attempt",
+        ) as reserve_call:
             answer, model, _ = support_llm._call_model(
                 "Fabric mod crashes",
                 [],
+                42,
             )
 
+        reserve_call.assert_called_once_with(
+            42,
+            check_cooldown=True,
+        )
         sent_messages = create_completion.call_args.kwargs["messages"]
         documentation_message = next(
             message

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from ai_gateway import AIGatewayError, create_chat_completion
+from ai_usage import AICallLimitError
 
 from .policy import TIMEOUT_MINUTES_BY_SEVERITY, WARNING_RULE_IDS
 
@@ -285,6 +286,8 @@ def _analyze_sync(
             default_timeout=60,
             response_format={"type": "json_object"},
         )
+    except AICallLimitError as exc:
+        raise ModerationAIError(str(exc)) from exc
     except AIGatewayError as exc:
         moderation_messages = {
             "configuration": "AI-аналіз не налаштований: перевірте змінні LLM у .env.",

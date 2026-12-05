@@ -1,8 +1,9 @@
 """Persistent per-guild Discord channel and support configuration."""
 
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+
+from db_utils import db_connection
 
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -36,7 +37,7 @@ CONFIG_COLUMNS = {
 
 def ensure_config_table() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with db_connection(DATABASE_PATH) as connection:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS guild_config (
@@ -67,7 +68,7 @@ def _config_from_row(row: tuple[int, ...]) -> GuildConfig:
 
 def load_guild_configs() -> dict[int, GuildConfig]:
     ensure_config_table()
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with db_connection(DATABASE_PATH) as connection:
         rows = connection.execute(
             """
             SELECT guild_id, rules_channel_id, chat_channel_id,
@@ -92,7 +93,7 @@ def update_guild_config(guild_id: int, **changes: int) -> GuildConfig:
     ensure_config_table()
     assignments = ", ".join(f"{column} = ?" for column in changes)
     values = [*changes.values(), guild_id]
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with db_connection(DATABASE_PATH) as connection:
         connection.execute(
             "INSERT OR IGNORE INTO guild_config (guild_id) VALUES (?)",
             (guild_id,),

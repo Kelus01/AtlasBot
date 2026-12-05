@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 import disnake
 from disnake.ext import commands
+from db_utils import db_connection
 from moderation_ai import ModerationAIError, analyze_messages, read_moderation_rules
 from moderation_ai.policy import (
     BASE_AUTOMOD_TIMEOUT_MINUTES,
@@ -120,7 +121,7 @@ class Admin(AdminAutoModMixin, commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS warnings (
@@ -334,7 +335,7 @@ class Admin(AdminAutoModMixin, commands.Cog):
             await inter.response.send_message(error, ephemeral=True)
             return
 
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 INSERT INTO warnings (guild_id, user_id, moderator_id, reason, created_at)
@@ -401,7 +402,7 @@ class Admin(AdminAutoModMixin, commands.Cog):
             )
             return
 
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             connection.row_factory = sqlite3.Row
             active_count = connection.execute(
                 """
@@ -573,7 +574,7 @@ class Admin(AdminAutoModMixin, commands.Cog):
             )
             return
 
-        with sqlite3.connect(DATABASE_PATH) as connection:
+        with db_connection(DATABASE_PATH) as connection:
             cursor = connection.execute(
                 """
                 UPDATE warnings

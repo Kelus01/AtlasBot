@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +17,8 @@ from openai import (
     OpenAI,
     OpenAIError,
 )
+
+from ai_usage import reserve_ai_attempt
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -114,7 +117,10 @@ def create_chat_completion(
     default_timeout: float = 30.0,
     response_format: dict[str, str] | None = None,
     settings: AISettings | None = None,
+    before_attempt: Callable[[], None] | None = None,
 ) -> Any:
+    if before_attempt is None:
+        before_attempt = reserve_ai_attempt
     config = settings or load_ai_settings(default_timeout=default_timeout)
     client = OpenAI(
         base_url=config.base_url,
@@ -138,6 +144,8 @@ def create_chat_completion(
         model,
     )
     for attempt in range(len(RETRY_DELAYS) + 1):
+        if before_attempt is not None:
+            before_attempt()
         try:
             response = client.chat.completions.create(**request_options)
         except APITimeoutError as exc:

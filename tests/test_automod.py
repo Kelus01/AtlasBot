@@ -1,4 +1,3 @@
-import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -8,6 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, patch
 
 import disnake
+from db_utils import db_connection
 
 import cogs.admin as admin_module
 import guild_config
@@ -70,7 +70,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.config_data_dir_patcher.stop)
         self.addCleanup(self.config_database_patcher.stop)
         self.cog = admin_module.Admin(SimpleNamespace())
-        with sqlite3.connect(database_path) as connection:
+        with db_connection(database_path) as connection:
             connection.execute(
                 """
                 INSERT INTO automod_incidents
@@ -159,7 +159,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.review_automod(interaction, action="warning")
         await self.cog.review_automod(interaction, action="warning")
 
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status, warning_id = connection.execute(
                 "SELECT status, warning_id FROM automod_incidents WHERE id = 1"
             ).fetchone()
@@ -176,7 +176,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         await self.cog.review_automod(interaction, action="dismiss")
 
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status = connection.execute(
                 "SELECT status FROM automod_incidents WHERE id = 1"
             ).fetchone()[0]
@@ -188,7 +188,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(warning_count, 0)
 
     async def test_third_automod_warning_offers_ban_without_applying_it(self) -> None:
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             connection.executemany(
                 """
                 INSERT INTO warnings
@@ -219,7 +219,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         interaction.guild.get_member(3).ban.assert_not_awaited()
 
     async def test_manual_third_warning_sends_ban_review_to_automod_channel(self) -> None:
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             connection.executemany(
                 """
                 INSERT INTO warnings
@@ -280,7 +280,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.review_automod_ban(review_interaction)
 
         review_interaction.guild.get_member(3).ban.assert_awaited_once()
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status = connection.execute(
                 "SELECT status FROM automod_incidents WHERE id = 2"
             ).fetchone()[0]
@@ -309,7 +309,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(buttons[admin_module.AUTOMOD_BAN_CUSTOM_ID].disabled)
 
     async def test_automod_timeout_uses_recommended_duration(self) -> None:
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             connection.execute(
                 """
                 UPDATE automod_incidents SET rule_ids = '["1.4"]', timeout_minutes = 60
@@ -326,14 +326,14 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             target.timeout.await_args.kwargs["duration"].total_seconds(),
             3600,
         )
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status = connection.execute(
                 "SELECT status FROM automod_incidents WHERE id = 1"
             ).fetchone()[0]
         self.assertEqual(status, "timed_out")
 
     async def test_ban_button_requires_three_active_warnings_and_bans_on_click(self) -> None:
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             connection.executemany(
                 """
                 INSERT INTO warnings
@@ -348,7 +348,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
 
         target = interaction.guild.get_member(3)
         target.ban.assert_awaited_once()
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status = connection.execute(
                 "SELECT status FROM automod_incidents WHERE id = 1"
             ).fetchone()[0]
@@ -670,7 +670,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cog._send_rule_alert.assert_not_awaited()
 
     async def test_rule_report_redacts_personal_data_and_persists_incident(self) -> None:
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             connection.executemany(
                 """
                 INSERT INTO warnings
@@ -761,7 +761,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[email приховано]", embed_text)
         self.assertIn("Automod incident #2", sent_embed.footer.text or "")
 
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             status, user_id, message_ids, reason = connection.execute(
                 """
                 SELECT status, user_id, message_ids, reason
@@ -823,7 +823,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             )
 
         analyzer.assert_awaited_once()
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             incident_count = connection.execute(
                 "SELECT COUNT(*) FROM automod_incidents"
             ).fetchone()[0]
@@ -963,7 +963,7 @@ class AutomodReviewTests(unittest.IsolatedAsyncioTestCase):
             embed_text,
         )
         self.assertNotIn(private_context, embed_text)
-        with sqlite3.connect(admin_module.DATABASE_PATH) as connection:
+        with db_connection(admin_module.DATABASE_PATH) as connection:
             reason = connection.execute(
                 "SELECT reason FROM automod_incidents WHERE id = 2"
             ).fetchone()[0]
